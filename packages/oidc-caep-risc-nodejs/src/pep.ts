@@ -5,23 +5,44 @@
 // the provider's issuer and application to clientId. The PEP's key must differ from the
 // private_key_jwt key and the DPoP key (RFC 7638 thumbprints), as in oidc-caep-risc-rust.
 //
-// Only types are imported from iya-pep here, so loading this module loads nothing of it. The
+// Only types are imported from iya-pep here, and none reaches the published declarations, so
+// neither loading this module nor type-checking against this library needs the package. The
 // package itself is imported with a non-literal specifier when a PEP is built.
 
 import type * as IyaPep from 'iya-pep';
-import type { Decision, Obligation } from 'iya-pep';
 import type { ResolvedConfig } from './config.ts';
 import type { DpopSigner } from './dpop.ts';
 import { OidcError } from './errors.ts';
 import type { ProviderMetadata } from './discovery.ts';
 import { subjectId, subjectProperties, type PepLogin } from './pep-subject.ts';
 
-export type { Decision, Obligation };
+/** A JSON value, as iya-pep's `Json`. */
+export type PepJson = null | boolean | number | string | PepJson[] | { [key: string]: PepJson };
+
+/** An obligation or advice: iya-pep's `Obligation`. */
+export interface Obligation {
+  id: string;
+  /** The Obligations Profile type, or `custom`; for an XACML advice, its id. */
+  kind: string;
+  properties: { [key: string]: PepJson };
+}
 
 /**
- * The decision: iya-pep's `Decision`. `kind` is `Permit`, `Deny` or `Unavailable`; `httpStatus()` is
- * 200 only for a Permit. Kept under this library's earlier name.
+ * The decision: iya-pep's `Decision`. Every decision this library returns IS the package's
+ * instance; this is its type, written out so that the published declarations do not need the
+ * optional package, and held to the package's own by test/decision-shape.ts (`npm test` fails if
+ * they differ). `kind` is `Permit`, `Deny` or `Unavailable`; `httpStatus()` is 200 only for a Permit.
  */
+export interface Decision {
+  readonly kind: 'Permit' | 'Deny' | 'Unavailable';
+  readonly obligations: Obligation[];
+  readonly advice: Obligation[];
+  readonly why: string;
+  isPermit(): boolean;
+  httpStatus(): number;
+}
+
+/** {@link Decision}, under this library's earlier name. */
 export type PepDecision = Decision;
 
 /** The iya-pep commit this library is built and tested with, and the install that enables the PEP. */
@@ -64,7 +85,7 @@ function detailOf(err: unknown): string {
 let loading: Promise<PepModule> | undefined;
 
 /** iya-pep, imported once. A missing package is the config error {@link PEP_NOT_INSTALLED}. */
-export function loadPepPackage(): Promise<PepModule> {
+function loadPepPackage(): Promise<PepModule> {
   // A non-literal specifier, so nothing resolves iya-pep until a PEP is built.
   const specifier = 'iya-pep';
   loading ??= (import(specifier) as Promise<PepModule>).catch((err: unknown) => {
@@ -93,7 +114,7 @@ export async function madeDecision(kind: 'Deny' | 'Unavailable', why: string): P
       advice: [],
       isPermit: () => false,
       httpStatus: () => 403,
-    }) as unknown as Decision;
+    }) satisfies Decision;
   }
 }
 

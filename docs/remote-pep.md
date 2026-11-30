@@ -185,7 +185,7 @@ Only the properties the catalogue declares are sent.
 
 **Without a `pep` section**, `rp.pep` is null and `decide` answers `Unavailable` (`httpStatus()` 403) with `why` `no pep section is configured`. It never throws. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide`.
 
-**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault (an exception included) is `Unavailable` (`httpStatus()` 403). The answer is `iya-pep`'s own `Decision`, re-exported as a type (`Decision`, and `PepDecision` as before), the same in all four Node.js libraries as `iya_pep::Decision` is in the Rust ones: `kind` is `Permit`, `Deny`, or `Unavailable`, `why`, `obligations` and `advice` are properties, and `isPermit()` and `httpStatus()` are methods. `httpStatus()` stays 403 for both of the refusals.
+**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault (an exception included) is `Unavailable` (`httpStatus()` 403). The answer is `iya-pep`'s own `Decision` instance, the same in all four Node.js libraries as `iya_pep::Decision` is in the Rust ones. Its type is exported as `Decision` (and `PepDecision` as before), written out member for member so that type-checking against this library never needs the optional package, and held to the package's by `test/decision-shape.ts`: `kind` is `Permit`, `Deny`, or `Unavailable`, `why`, `obligations` and `advice` are properties, and `isPermit()` and `httpStatus()` are methods. `httpStatus()` stays 403 for both of the refusals.
 
 ### Obligations
 

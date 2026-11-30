@@ -31,6 +31,7 @@ RUN npm run build -w packages/oidc-caep-risc-nodejs
 FROM build AS test
 RUN apk add --no-cache openssl
 COPY packages/oidc-caep-risc-nodejs/test packages/oidc-caep-risc-nodejs/test
+COPY packages/oidc-caep-risc-nodejs/tsconfig.check.json packages/oidc-caep-risc-nodejs/
 COPY scripts scripts
 COPY VERSION VERSION
 COPY demo/oidc.json demo/oidc.json
