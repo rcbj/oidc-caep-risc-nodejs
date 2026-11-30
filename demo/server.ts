@@ -75,8 +75,11 @@ const SSF = !signalsOff && loaded?.ssf?.transmitter ? loaded.ssf : undefined;
 // The relying party is built on first use and again after a failure, so the demo starts (and is
 // healthy) before the provider is reachable or the setup script has written the client secret.
 let rpPromise: Promise<RelyingParty> | undefined;
+/** Set once the relying party has been built with a pep section. The top bar then links the two pages. */
+let pepOn = false;
 function relyingParty(): Promise<RelyingParty> {
   rpPromise ??= loadRelyingParty().then((rp) => {
+    pepOn = rp.pep != null;
     startReceiver(rp);
     return rp;
   }, (err: unknown) => {
@@ -153,10 +156,14 @@ function tell(sid: string, event: string, data: unknown, id?: number): void {
 const shortType = (uri: string) => uri.replace(/^.*\/event-type\//, '');
 const familyOf = (uri: string): LoggedEvent['family'] => (/\/caep\//.test(uri) ? 'CAEP' : /\/risc\//.test(uri) ? 'RISC' : 'SSF');
 // The heading and the account list show the directory uid. The subject stays the protocol
-// subject, which is what Shared Signals match. A code-flow ID token omits profile claims, so
-// the uid is UserInfo `preferred_username` (filled below). The access token's `username`
-// claim is that same uid when UserInfo does not return one.
-const who = (login: OidcLogin) => login.preferredUsername || login.email || login.subject;
+// subject, which is what Shared Signals match. UserInfo is merged onto the login; its `username`
+// claim is the uid, then `preferred_username`, then the access token's `username` claim.
+const usernameOf = (login: OidcLogin): string | undefined => {
+  const claim = login.claims?.username;
+  if (typeof claim === 'string' && claim) return claim;
+  return login.preferredUsername;
+};
+const who = (login: OidcLogin) => usernameOf(login) || login.email || login.subject;
 
 function accessUsername(token: string): string | undefined {
   const payload = token.split('.')[1];
@@ -368,12 +375,21 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+function siteHeader(session?: Session): string {
+  const links = ['<a href="/">Demo home</a>'];
+  if (pepOn) links.push('<a href="/attribute-protected">Attribute-protected</a>', '<a href="/orders/42">Order 42</a>');
+  const menu = session
+    ? `<details class="acct-menu"><summary>${esc(who(session.login))}</summary><a role="menuitem" href="/login?add=1">Sign in with another account</a><form method="post" action="/logout"><button type="submit" role="menuitem">Sign out</button></form></details>`
+    : '';
+  return `<header class="topbar"><a class="brand" href="/">oidc-caep-risc-nodejs demo</a><nav class="site-nav" aria-label="Demo">${links.join('')}</nav>${menu}</header>`;
+}
+
+function page(title: string, body: string, session?: Session): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">oidc-caep-risc-nodejs demo</a></header><main>
+<body>${siteHeader(session)}<main>
 ${body}
 </main><footer>A traditional web application signing in with OpenID Connect through <a href="https://www.npmjs.com/package/oidc-caep-risc-nodejs">oidc-caep-risc-nodejs</a>.</footer></body>
 </html>
@@ -452,7 +468,8 @@ ${accounts.length > 1 ? '<form method="post" action="/logout" class="inline"><bu
 function claimRows(login: OidcLogin): string {
   const claims = login.claims;
   const rows: Array<[string, string]> = [];
-  if (login.preferredUsername) rows.push(['Username', login.preferredUsername]);
+  const shownUser = usernameOf(login);
+  if (shownUser) rows.push(['Username', shownUser]);
   rows.push(['Subject', login.subject], ['Issuer', login.issuer]);
   if (login.email) rows.push(['Email', login.email]);
   if (login.name) rows.push(['Name', login.name]);
@@ -471,7 +488,11 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
     const identity = `<table class="facts">${claimRows(l)}</table>
 <p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p>`;
     const count = session.signals.length;
+    const enforced = pepOn
+      ? '<p><a href="/attribute-protected">Attribute-protected</a> <a href="/orders/42">Order 42</a></p>'
+      : '';
     return page('Signed in', `<h1>Signed in as ${esc(who(l))}</h1>
+${enforced}
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
@@ -479,7 +500,7 @@ ${tabs(base, tab, count)}
 <p id="signal-toast" class="notice" hidden></p>
 <div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, session);
   }
   return page('Sign in', `<h1>Sign in with OpenID Connect</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
@@ -508,11 +529,19 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const accounts = accountsOf(req);
+    let pepStatus: unknown;
+    try {
+      const party = await relyingParty();
+      if (party.pep) pepStatus = await Promise.resolve(party.pep.status());
+    } catch (err) {
+      console.warn(`relying party not ready: ${logged(err)}`);
+    }
     const body = {
       signedIn: accounts.length > 0,
       subject: accounts[0] ? who(accounts[0].session.login) : null,
       receiver: receiverState,
       events: liveEvents.map((event) => ({ type: event.type, jti: event.jti })),
+      ...(pepStatus !== undefined ? { pep: pepStatus } : {}),
     };
     return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json; charset=utf-8' });
   }
@@ -708,7 +737,47 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  const order = /^\/orders\/([^/]+)$/.exec(url.pathname);
+  if (url.pathname === '/attribute-protected' || order) {
+    return enforced(req, res, order ? 'order' : 'attribute', order?.[1] ? decodeURIComponent(order[1]) : 'attr1');
+  }
+
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
+}
+
+/** GET (and HEAD) is read; any other method on an order is write. Signed out is 401, before the PEP. */
+async function enforced(req: IncomingMessage, res: ServerResponse, kind: 'attribute' | 'order', id: string): Promise<void> {
+  const session = accountsOf(req)[0]?.session;
+  if (!session) {
+    send(res, 401, page('Sign in first', '<h1>Sign in first</h1><p><a href="/login">Sign in</a></p>'));
+    return;
+  }
+  let party: RelyingParty | undefined;
+  try {
+    party = await relyingParty();
+  } catch (err) {
+    console.warn(`relying party not ready: ${logged(err)}`);
+  }
+  if (!party?.pep) {
+    send(res, 403, page('Not allowed', '<h1>Not allowed</h1><p>No decision could be asked for.</p>', session));
+    return;
+  }
+  const method = req.method ?? 'GET';
+  const action = kind === 'order' && method !== 'GET' && method !== 'HEAD' ? 'write' : 'read';
+  const access = kind === 'order'
+    ? { action, resourceType: 'order', resourceId: id }
+    : { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' };
+  const decision = await party.decide(session.login, access);
+  const status = decision.httpStatus();
+  if (decision.isPermit()) {
+    if (kind === 'order') {
+      send(res, status, page(`Order ${id}`, `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>`, session));
+    } else {
+      send(res, status, page('Allowed', '<h1>Allowed</h1><p>The PEP permitted it: your attr1 is abc123.</p>', session));
+    }
+    return;
+  }
+  send(res, status, page('Not allowed', '<h1>Not allowed</h1>', session));
 }
 
 const server = http.createServer((req, res) => {
@@ -732,6 +801,9 @@ server.listen(PORT, () => console.log(`oidc-caep-risc-nodejs demo on port ${PORT
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     receiver?.stop();
-    server.close(() => process.exit(0));
+    const finish = () => { server.close(() => process.exit(0)); };
+    if (!rpPromise) { finish(); return; }
+    // The receiver stops first, then the PEP, the same order the Java demo uses.
+    void rpPromise.then((party) => party.pep?.stop()).finally(finish);
   });
 }

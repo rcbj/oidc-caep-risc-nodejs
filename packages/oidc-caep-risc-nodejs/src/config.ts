@@ -82,7 +82,13 @@ export interface OidcConfigFile {
    * transmitter, and drops `ssf.read` and `ssf.manage` from the scopes.
    */
   signals?: boolean;
-  ssf?: { transmitter?: string; pollIntervalMs?: number };
+  /**
+   * The embedded PEP (iya-pep). Omitted, the library decides nothing. `pdpUrl` defaults to the
+   * provider's issuer and `application` to `clientId`. `assertionKey` stays a path: the PEP reads
+   * the key itself. Unknown members are refused when the PEP is built.
+   */
+  pep?: Record<string, unknown>;
+  ssf?: { transmitter?: string; pollIntervalMs?: number; addSubjects?: boolean };
 }
 
 /** Configuration after paths and secrets have been read. */
@@ -113,7 +119,9 @@ export interface ResolvedConfig {
   tlsCa?: string;
   /** Set only when CAEP and RISC are off. Omitted means on. */
   signals?: false;
-  ssf?: { transmitter: string; pollIntervalMs?: number };
+  /** The pep section, kept as written. Absent when the configuration has none. */
+  pep?: Record<string, unknown>;
+  ssf?: { transmitter: string; pollIntervalMs?: number; addSubjects?: boolean };
 }
 
 /** The members of {@link ResolvedConfig} that have a default. */
@@ -249,6 +257,12 @@ export function finishConfig(config: RelyingPartyConfig): ResolvedConfig {
   }
   const require = config.requireIdTokenTypAndAtHash ?? true;
   if (typeof require !== 'boolean') throw new OidcError('config', 'requireIdTokenTypAndAtHash must be true or false');
+  if (config.pep !== undefined && config.pep !== null && (typeof config.pep !== 'object' || Array.isArray(config.pep))) {
+    throw new OidcError('config', 'pep must be an object');
+  }
+  if (config.ssf && Object.hasOwn(config.ssf, 'addSubjects') && typeof config.ssf.addSubjects !== 'boolean') {
+    throw new OidcError('config', 'ssf.addSubjects must be true or false');
+  }
   const acrValues = acrList(config.acrValues);
   const { acrValues: _acr, ...rest } = config;
   return {
@@ -327,12 +341,26 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
   let dpopKeyPem: string | undefined;
   if (doc.dpopKey) dpopKeyPem = keyValue(doc.dpopKey, baseDir, 'the DPoP key');
 
+  if (doc.ssf && Object.hasOwn(doc.ssf, 'addSubjects') && typeof doc.ssf.addSubjects !== 'boolean') {
+    throw new OidcError('config', 'ssf.addSubjects must be true or false');
+  }
+  let pep: Record<string, unknown> | undefined;
+  if (doc.pep !== undefined && doc.pep !== null) {
+    if (typeof doc.pep !== 'object' || Array.isArray(doc.pep)) throw new OidcError('config', 'pep must be an object');
+    // assertionKey stays the path the PEP re-reads. It is not loaded here.
+    pep = { ...doc.pep };
+  }
+
   const postLogout = String(doc.postLogoutRedirectUri ?? doc.post_logout_redirect_uri ?? '').trim();
   let ssf: ResolvedConfig['ssf'];
   if (signals && doc.ssf?.transmitter) {
     const transmitter = trimTrailingSlashes(doc.ssf.transmitter);
     if (!/^https?:\/\//.test(transmitter)) throw new OidcError('config', 'ssf.transmitter must be an http(s) URL');
-    ssf = { transmitter, ...(doc.ssf.pollIntervalMs ? { pollIntervalMs: doc.ssf.pollIntervalMs } : {}) };
+    ssf = {
+      transmitter,
+      ...(doc.ssf.pollIntervalMs ? { pollIntervalMs: doc.ssf.pollIntervalMs } : {}),
+      ...(doc.ssf.addSubjects === false ? { addSubjects: false as const } : {}),
+    };
   }
 
   const acrValues = acrList(doc.acrValues);
@@ -360,6 +388,7 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
     allowInsecure,
     ...(tlsCa ? { tlsCa } : {}),
     ...(signals ? {} : { signals: false as const }),
+    ...(pep ? { pep } : {}),
     ...(ssf ? { ssf } : {}),
   });
 }

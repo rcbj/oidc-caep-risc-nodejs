@@ -13,6 +13,7 @@ import { OidcError, type OidcErrorCode } from './errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
+import type { AccessRequest, EmbeddedPep, PepDecision } from './pep.ts';
 import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
 
 /** An access token is renewed when it has this little time left. */
@@ -150,6 +151,7 @@ export class RelyingParty {
   readonly metadata: ProviderMetadata;
   readonly #key: SigningKey | undefined;
   readonly #dpop: DpopSigner | undefined;
+  readonly #pep: EmbeddedPep | null;
   readonly #store: TokenStore;
   readonly #renewing = new Map<string, Promise<AccessToken>>();
   #jwks: JWTVerifyGetKey | undefined;
@@ -158,11 +160,12 @@ export class RelyingParty {
   #clientCredentials: { scope: string; token: ClientCredentials; until: number } | undefined;
 
   private constructor(config: ResolvedConfig, metadata: ProviderMetadata, key: SigningKey | undefined,
-    dpop: DpopSigner | undefined, store: TokenStore) {
+    dpop: DpopSigner | undefined, pep: EmbeddedPep | null, store: TokenStore) {
     this.config = config;
     this.metadata = metadata;
     this.#key = key;
     this.#dpop = dpop;
+    this.#pep = pep;
     this.#store = store;
     this.#algorithms = idTokenAlgorithms(metadata.id_token_signing_alg_values_supported, config.idTokenSignedResponseAlg, config.idTokenSigningAlgs);
   }
@@ -228,7 +231,24 @@ export class RelyingParty {
     }
     const dpop = config.dpop !== 'never' && dpopOffered ? await DpopSigner.create(config.dpopKeyPem) : undefined;
     const key = config.privateKeyPem ? await loadPrivateKey(config.privateKeyPem, config.privateKeyAlg) : undefined;
-    return new RelyingParty(config, metadata, key, dpop, options.tokenStore ?? new MemoryTokenStore());
+    // pep.ts, and through it iya-pep, load only when a pep section is present.
+    const pep = config.pep != null ? await (await import('./pep.ts')).buildEmbeddedPep(config, metadata, dpop) : null;
+    return new RelyingParty(config, metadata, key, dpop, pep, options.tokenStore ?? new MemoryTokenStore());
+  }
+
+  /** The embedded PEP, or null when the configuration has no pep section. */
+  get pep(): EmbeddedPep | null {
+    return this.#pep;
+  }
+
+  /**
+   * Decides one access for a sign-in. With no pep section this throws: the caller answers 403
+   * itself, and nothing here permits by default. The PEP's own decide never throws; a failure is a
+   * non-permit whose {@link PepDecision.httpStatus} is 403.
+   */
+  async decide(login: OidcLogin, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<PepDecision> {
+    if (!this.#pep) throw new OidcError('config', 'no pep section is configured');
+    return this.#pep.decide(login, access, userinfo);
   }
 
   /** Whether this client sends DPoP proofs, and so receives DPoP-bound tokens. */

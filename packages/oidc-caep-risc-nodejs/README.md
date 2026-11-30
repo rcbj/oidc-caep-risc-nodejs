@@ -1,6 +1,6 @@
 # oidc-caep-risc-nodejs
 
-A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). One runtime dependency: [`jose`](https://github.com/panva/jose). Everything else is `node:crypto`, `node:http` and `node:https`.
+A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`jose`](https://github.com/panva/jose), and [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#develop`) when the configuration has a `pep` section. That package is not on npm yet. A process with no `pep` section does not load it. Everything else is `node:crypto`, `node:http` and `node:https`.
 
 The client is confidential. `token_endpoint_auth_method` of `none` is refused. A public client belongs in [oidc-caep-client](https://github.com/rcbj/oidc-caep-client), which is a browser application. The discovery URL and the default scopes here are the same ones that project uses.
 
@@ -87,6 +87,8 @@ Names follow oidc-caep-client where the two overlap (`metadataUrl`, `client_id`,
 | `signals` | on | `false` turns CAEP and RISC off. No `ssf` block is resolved, the transmitter is not contacted, and `ssf.read` and `ssf.manage` are not requested. Anything other than `true` or `false` is an error. Omitted is the same as `true`. |
 | `ssf.transmitter` | — | The Shared Signals transmitter, used when signals are on. Its configuration is read from `/.well-known/ssf-configuration`. |
 | `ssf.pollIntervalMs` | `5000` | How long the receiver waits between empty polls. |
+| `ssf.addSubjects` | on | `false` turns Add Subject and Remove Subject off. Anything other than `true` or `false` is an error. |
+| `pep` | off | An object. Present, the relying party builds an embedded iya-sts PEP (`iya-pep`). `name` and `assertionKey` are required. `mode` defaults to `local`. `pdpUrl` defaults to the provider's issuer and `application` to `clientId`. See [Using the iya-sts Remote PEP](https://rcbj.github.io/oidc-caep-risc-nodejs/remote-pep.html). |
 
 `RelyingParty.create(config)` takes the same members after `resolveConfig` has read the files. A configuration built by hand gets the same defaults and the same checks: the members with a default may be left out, and the redirect URIs are held to the same rule. `RelyingParty.create(config, { tokenStore })` and `RelyingParty.fromFile(path, { tokenStore })` take the session cache's store (see below).
 
