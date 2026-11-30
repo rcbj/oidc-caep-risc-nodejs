@@ -372,7 +372,8 @@ export async function buildEmbeddedPep(config: ResolvedConfig, metadata: Provide
         const raw = await engine.decide?.(subject, accessOf(loaded, access));
         return decisionOf(raw);
       } catch (err) {
-        return new PepDecision(false, detailOf(err), [], []);
+        // An exception is a fault, not a policy answer: Unavailable, as the package's own decide.
+        return new PepDecision(false, detailOf(err), [], [], 'Unavailable');
       }
     },
   };

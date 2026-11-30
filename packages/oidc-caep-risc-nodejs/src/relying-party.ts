@@ -242,12 +242,16 @@ export class RelyingParty {
   }
 
   /**
-   * Decides one access for a sign-in. With no pep section this throws: the caller answers 403
-   * itself, and nothing here permits by default. The PEP's own decide never throws; a failure is a
-   * non-permit whose {@link PepDecision.httpStatus} is 403.
+   * Decides one access for a sign-in. With no pep section the answer is `Unavailable`
+   * ({@link PepDecision.httpStatus} 403): nothing here permits by default. This never throws; a
+   * failure is a non-permit whose {@link PepDecision.httpStatus} is 403.
    */
   async decide(login: OidcLogin, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<PepDecision> {
-    if (!this.#pep) throw new OidcError('config', 'no pep section is configured');
+    if (!this.#pep) {
+      // Loaded here, as in create(), so a process with no pep section loads no PEP code until asked.
+      const { PepDecision: Made } = await import('./pep.ts');
+      return new Made(false, 'no pep section is configured', [], [], 'Unavailable');
+    }
     return this.#pep.decide(login, access, userinfo);
   }
 
