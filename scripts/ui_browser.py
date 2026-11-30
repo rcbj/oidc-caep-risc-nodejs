@@ -129,8 +129,12 @@ def sign_in(page, user, password, label, previous=None):
 
 
 def by_link(page, label, link, path, status, title):
-    """The top bar's link: the document response's status and the heading."""
-    with page.expect_response(lambda r: r.url == DEMO + path and r.request.resource_type == "document") as answered:
+    """The top bar's link: the document response's status and the heading. On an account's page the
+    link is scoped to that account, /u/<account><path>."""
+    def ours(r):
+        scoped = r.url.startswith(DEMO + "/u/") and r.url.endswith(path)
+        return (r.url == DEMO + path or scoped) and r.request.resource_type == "document"
+    with page.expect_response(ours) as answered:
         page.locator("header.topbar nav.site-nav").get_by_role("link", name=link).click()
     page.wait_for_load_state("load")
     check(f"{label}: {link} link -> GET {path} status", answered.value.status, status)
