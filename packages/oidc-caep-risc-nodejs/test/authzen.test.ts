@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MemoryTokenStore, RelyingParty } from '../src/index.ts';
-import { PepDecision } from '../src/pep.ts';
+import type { Decision } from '../src/pep.ts';
 import type { OidcLogin } from '../src/relying-party.ts';
 
 const TABLE_PATH = join(dirname(fileURLToPath(import.meta.url)), 'authzen_cases.json');
@@ -35,9 +35,10 @@ const table = JSON.parse(readFileSync(TABLE_PATH, 'utf8')) as {
 function obligationsOf(list: unknown): Array<{ type: string; properties: Record<string, unknown> }> {
   const rows = Array.isArray(list) ? list : [];
   return rows.map((item) => {
-    const row = item && typeof item === 'object' ? item as { type?: unknown; properties?: unknown } : {};
+    // The package's obligation names its type `kind`; the table's expectations name it `type`.
+    const row = item && typeof item === 'object' ? item as { kind?: unknown; type?: unknown; properties?: unknown } : {};
     const properties = row.properties && typeof row.properties === 'object' ? row.properties as Record<string, unknown> : {};
-    return { type: String(row.type ?? ''), properties };
+    return { type: String(row.kind ?? row.type ?? ''), properties };
   }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 }
 
@@ -46,10 +47,10 @@ function expectedOf(one: (typeof table.cases)[number]): { decision: string; obli
   return handed.length ? { decision: String(one.expect.decision), obligations: handed } : { decision: String(one.expect.decision) };
 }
 
-function answerOf(decision: PepDecision): { decision: string; obligations?: ReturnType<typeof obligationsOf> } {
-  const name = decision.kind();
+function answerOf(decision: Decision): { decision: string; obligations?: ReturnType<typeof obligationsOf> } {
+  const name = decision.kind;
   if (name !== 'Permit') return { decision: name };
-  const handed = obligationsOf(decision.obligations());
+  const handed = obligationsOf(decision.obligations);
   return handed.length ? { decision: 'Permit', obligations: handed } : { decision: 'Permit' };
 }
 
@@ -158,8 +159,10 @@ describe('the AuthZEN table', () => {
             subject: login.subject, issuer: login.issuer, idToken: login.idToken, claims,
             accessToken: login.accessToken, tokenType: login.tokenType, expiresAt: Date.now() + 3_600_000,
           });
-          if (one.session === 'ended') await slot.rp.removeSession(id);
-          if (await slot.store.get(id) == null) return new PepDecision(false, 'no signed-in session', [], [], 'Deny');
+          if (one.session === 'ended') {
+            await slot.rp.removeSession(id);
+            return slot.rp.decideSession(id, access);
+          }
         }
         return slot.rp.decide(login, access);
       };
@@ -173,7 +176,7 @@ describe('the AuthZEN table', () => {
       if (JSON.stringify(gotCentral) !== JSON.stringify(gotLocal) || JSON.stringify(gotCentral) !== JSON.stringify(expected) || JSON.stringify(gotLocal) !== JSON.stringify(expected)) {
         mismatches.push({
           case: one.name, app: one.app, central: gotCentral, local: gotLocal, expected,
-          centralWhy: central.why(), localWhy: local.why(),
+          centralWhy: central.why, localWhy: local.why,
         });
       }
     }

@@ -13,7 +13,7 @@ import { OidcError, type OidcErrorCode } from './errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
-import type { AccessRequest, EmbeddedPep, PepDecision } from './pep.ts';
+import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
 import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
 
 /** An access token is renewed when it has this little time left. */
@@ -243,16 +243,30 @@ export class RelyingParty {
 
   /**
    * Decides one access for a sign-in. With no pep section the answer is `Unavailable`
-   * ({@link PepDecision.httpStatus} 403): nothing here permits by default. This never throws; a
-   * failure is a non-permit whose {@link PepDecision.httpStatus} is 403.
+   * (`httpStatus()` 403): nothing here permits by default. This never throws; a failure is a
+   * non-permit whose `httpStatus()` is 403. The decision is iya-pep's `Decision`.
    */
-  async decide(login: OidcLogin, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<PepDecision> {
+  async decide(login: OidcLogin, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<Decision> {
     if (!this.#pep) {
       // Loaded here, as in create(), so a process with no pep section loads no PEP code until asked.
-      const { PepDecision: Made } = await import('./pep.ts');
-      return new Made(false, 'no pep section is configured', [], [], 'Unavailable');
+      const { madeDecision } = await import('./pep.ts');
+      return madeDecision('Unavailable', 'no pep section is configured');
     }
     return this.#pep.decide(login, access, userinfo);
+  }
+
+  /**
+   * {@link RelyingParty.decide} for the sign-in cached under `session`. A session that ended
+   * (signed out, its refresh failed, or removed by a CAEP `session-revoked`) has no subject, and is
+   * denied without asking the PEP. As oidc-caep-risc-rust's `decide_session`.
+   */
+  async decideSession(session: string, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<Decision> {
+    const login = await this.sessionTokens(session);
+    if (!login) {
+      const { madeDecision } = await import('./pep.ts');
+      return madeDecision('Deny', 'no signed-in session');
+    }
+    return this.decide(login, access, userinfo);
   }
 
   /** Whether this client sends DPoP proofs, and so receives DPoP-bound tokens. */

@@ -14,21 +14,24 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/oidc-caep-risc-nodejs/package.json packages/oidc-caep-risc-nodejs/
 COPY demo/package.json demo/
-# iya-pep is a git dependency (github:rcbj/iya-pep-nodejs#develop). npm fetches it with git.
+# iya-pep is an optional peer dependency pinned to a commit; the lockfile installs it (a dev dependency
+# of the library, a dependency of the demo). npm fetches it with git.
 RUN apk add --no-cache git \
  && npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the demo stage copies dist alone; no other package's install scripts run. Before the library's
+# build, which reads iya-pep's types (src/pep.ts imports types only).
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/oidc-caep-risc-nodejs/tsconfig.json packages/oidc-caep-risc-nodejs/
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 RUN npm run build -w packages/oidc-caep-risc-nodejs
-# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
-# and the demo stage copies dist alone; no other package's install scripts run.
-COPY scripts/ensure-iya-pep.mjs scripts/
-RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The unit suite. `docker build --target test .` runs it. The demo stage does not depend on it.
 FROM build AS test
 RUN apk add --no-cache openssl
 COPY packages/oidc-caep-risc-nodejs/test packages/oidc-caep-risc-nodejs/test
+COPY packages/oidc-caep-risc-nodejs/tsconfig.check.json packages/oidc-caep-risc-nodejs/
 COPY scripts scripts
 COPY VERSION VERSION
 COPY demo/oidc.json demo/oidc.json
