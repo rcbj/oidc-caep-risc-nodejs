@@ -88,7 +88,8 @@ interface EngineConfig {
 }
 
 interface EnginePep {
-  config?: () => EngineConfig;
+  /** A method on an earlier shape; iya-pep's `Pep.config` is the configuration object. */
+  config?: (() => EngineConfig) | EngineConfig;
   keyThumbprint?: () => string | Promise<string>;
   start?: () => unknown;
   stop?: () => unknown;
@@ -103,6 +104,11 @@ interface PepModule {
   PepConfig?: { fromJson?: (section: unknown, pdpUrl: string, application: string) => unknown };
   Subject?: { user?: (id: string, properties: Record<string, unknown>) => unknown };
   Access?: { of?: (action: string, resourceType: string, resourceId: string) => unknown };
+  /** iya-pep's exports. `PepConfig`, `Subject` and `Access` are types, so they are absent at runtime. */
+  fromJson?: (section: unknown, pdpUrl: string, application: string) => unknown;
+  create?: (config: unknown) => unknown;
+  user?: (id: string, properties: Record<string, unknown>) => unknown;
+  access?: (action: string, resourceType: string, resourceId: string) => unknown;
   EventStream?: Record<string, unknown>;
   default?: PepModule;
 }
@@ -165,7 +171,21 @@ async function loadEngine(): Promise<PepModule> {
 }
 
 function moduleOf(loaded: PepModule): PepModule {
-  return loaded.Pep || loaded.PepConfig ? loaded : (loaded.default ?? loaded);
+  return loaded.Pep || loaded.PepConfig || loaded.fromJson ? loaded : (loaded.default ?? loaded);
+}
+
+function readConfig(engine: EnginePep): EngineConfig {
+  const config = engine.config;
+  if (typeof config === 'function') {
+    try {
+      const current = config();
+      return current && typeof current === 'object' ? current : {};
+    } catch {
+      return {};
+    }
+  }
+  if (config && typeof config === 'object') return config;
+  return {};
 }
 
 function modeName(mode: unknown): string | undefined {
@@ -220,31 +240,42 @@ function obligationOf(item: unknown): unknown {
   return { type: type === undefined ? '' : String(type), properties: properties && typeof properties === 'object' ? properties : {} };
 }
 
+/** A field, or a method of an earlier shape. A method is called with the decision as `this`. */
+function memberOf(obj: object, name: string): unknown {
+  const member = (obj as Record<string, unknown>)[name];
+  if (typeof member !== 'function') return member;
+  try {
+    return (member as () => unknown).call(obj);
+  } catch {
+    return undefined;
+  }
+}
+
 function decisionOf(raw: unknown): PepDecision {
   if (!raw || typeof raw !== 'object') return new PepDecision(false, 'no decision', [], [], 'Unavailable');
-  const obj = raw as {
-    kind?: () => unknown;
-    isPermit?: () => boolean;
-    why?: () => string;
-    obligations?: () => unknown;
-    advice?: () => unknown;
-  };
+  const named = kindName(memberOf(raw, 'kind'));
+  const isPermit = (raw as { isPermit?: unknown }).isPermit;
   let permit = false;
-  try {
-    permit = typeof obj.isPermit === 'function' && obj.isPermit() === true;
-  } catch {
-    permit = false;
+  if (typeof isPermit === 'function') {
+    try {
+      permit = (isPermit as () => boolean).call(raw) === true;
+    } catch {
+      permit = false;
+    }
+  } else {
+    permit = named === 'Permit';
   }
-  const named = typeof obj.kind === 'function' ? kindName(obj.kind()) : undefined;
   const kind = named ?? (permit ? 'Permit' : 'Deny');
-  const why = typeof obj.why === 'function' ? String(obj.why() ?? '') : '';
-  const obligations = (typeof obj.obligations === 'function' ? listOf(obj.obligations()) : []).map(obligationOf);
-  const advice = (typeof obj.advice === 'function' ? listOf(obj.advice()) : []).map(obligationOf);
+  const whyRaw = memberOf(raw, 'why');
+  const why = whyRaw === undefined || whyRaw === null ? '' : String(whyRaw);
+  const obligations = listOf(memberOf(raw, 'obligations')).map(obligationOf);
+  const advice = listOf(memberOf(raw, 'advice')).map(obligationOf);
   return new PepDecision(kind === 'Permit' && permit, why, obligations, advice, kind === 'Permit' && !permit ? 'Deny' : kind);
 }
 
 function accessOf(mod: PepModule, access: AccessRequest): unknown {
-  const made = mod.Access?.of?.(access.action, access.resourceType, access.resourceId);
+  const of = mod.Access?.of ?? mod.access;
+  const made = typeof of === 'function' ? of(access.action, access.resourceType, access.resourceId) : undefined;
   const value = (made && typeof made === 'object' ? made : {
     action: access.action,
     resourceType: access.resourceType,
@@ -283,9 +314,11 @@ export async function buildEmbeddedPep(config: ResolvedConfig, metadata: Provide
   }
 
   const loaded = moduleOf(await loadEngine());
-  const fromJson = loaded.PepConfig?.fromJson;
-  const create = loaded.Pep?.create;
-  if (!fromJson || !create) throw new OidcError('config', NOT_INSTALLED);
+  // PepConfig.fromJson is absent: PepConfig is a type. The package exports fromJson and Pep.create.
+  // Treating that absence as "not installed" skips the PEP after a successful import.
+  const fromJson = loaded.PepConfig?.fromJson ?? loaded.fromJson;
+  const create = loaded.Pep?.create ?? loaded.create;
+  if (typeof fromJson !== 'function' || typeof create !== 'function') throw new OidcError('config', NOT_INSTALLED);
   const issuer = metadata.issuer || config.issuer || '';
   let engineConfig: unknown;
   try {
@@ -307,7 +340,7 @@ export async function buildEmbeddedPep(config: ResolvedConfig, metadata: Provide
 
   const view: EmbeddedPep = {
     config() {
-      const current = engine.config?.() ?? {};
+      const current = readConfig(engine);
       return {
         mode: modeName(current.mode),
         permitCacheMs: typeof current.permitCacheMs === 'number' ? current.permitCacheMs : undefined,
@@ -332,8 +365,9 @@ export async function buildEmbeddedPep(config: ResolvedConfig, metadata: Provide
     async decide(login, access, userinfo) {
       try {
         const properties = subjectProperties(login, userinfo);
-        const subject = loaded.Subject?.user
-          ? loaded.Subject.user(subjectId(login), properties)
+        const user = loaded.Subject?.user ?? loaded.user;
+        const subject = typeof user === 'function'
+          ? user(subjectId(login), properties)
           : { id: subjectId(login), properties };
         const raw = await engine.decide?.(subject, accessOf(loaded, access));
         return decisionOf(raw);

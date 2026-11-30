@@ -1,6 +1,6 @@
-// The embedded PEP's wiring, without iya-pep: subject ids, the configuration, the three keys, and a
-// relying party that has no pep section. A section whose keys differ reaches the dynamic import and
-// is refused because the package is not installed. Equal thumbprints are refused before that import.
+// The embedded PEP's wiring: subject ids, the configuration, the three keys, and the installed
+// iya-pep. A section whose keys differ imports the package and runs it. Equal thumbprints are
+// refused before that import.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -104,7 +104,7 @@ describe('the embedded PEP', () => {
     );
   });
 
-  it('refuses two of the three keys sharing a thumbprint before importing iya-pep', async () => {
+  it('refuses shared thumbprints before importing iya-pep, and runs the installed PEP when the keys differ', { timeout: 30_000 }, async () => {
     const shared = pem();
     const other = pem();
     const third = pem();
@@ -131,12 +131,36 @@ describe('the embedded PEP', () => {
     const path = join(dir, 'pep.pem');
     writeFileSync(path, third);
     const distinct = await DpopSigner.create(shared);
-    await assert.rejects(
-      () => buildEmbeddedPep(configured({
-        tokenEndpointAuthMethod: 'private_key_jwt', privateKeyPem: other,
-        pep: { name: 'pep', assertionKey: path },
-      }), metadata, distinct),
-      /the iya-pep package is not installed \(github:rcbj\/iya-pep-nodejs#develop\)/,
-    );
+    const pep = await buildEmbeddedPep(configured({
+      tokenEndpointAuthMethod: 'private_key_jwt', privateKeyPem: other,
+      pep: { name: 'pep', assertionKey: path, timeoutMs: 200 },
+    }), metadata, distinct);
+    try {
+      assert.ok(pep, 'iya-pep loaded');
+      assert.equal(pep.config().mode, 'local');
+      assert.equal(pep.config().application, 'app');
+      assert.equal(pep.config().permitCacheMs, 0);
+      pep.setEventStream('requested');
+      const ignored = pep.onPolicyEvent({ pep: 'someone-else' });
+      assert.equal(ignored, false);
+      const status = pep.status() as { name?: string; mode?: string; holdsPolicy?: boolean; eventStream?: string; decisions?: number };
+      assert.equal(status.name, 'pep');
+      assert.equal(status.mode, 'local');
+      assert.equal(status.holdsPolicy, false);
+      assert.equal(status.eventStream, 'requested');
+      assert.equal(status.decisions, 0);
+      const decision = await pep.decide(login, { action: 'read', resourceType: 'order', resourceId: '42' });
+      assert.equal(decision.kind(), 'Unavailable');
+      assert.equal(decision.isPermit(), false);
+      assert.equal(decision.httpStatus(), 403);
+      assert.match(decision.why(), /no policy/);
+      assert.deepEqual(decision.obligations(), []);
+      const after = pep.status() as { decisions?: number; unavailable?: number; holdsPolicy?: boolean };
+      assert.equal(after.decisions, 1);
+      assert.equal(after.unavailable, 1);
+      assert.equal(after.holdsPolicy, false);
+    } finally {
+      await pep?.stop();
+    }
   });
 });
