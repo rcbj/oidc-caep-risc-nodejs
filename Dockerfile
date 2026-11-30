@@ -20,6 +20,10 @@ RUN apk add --no-cache git \
 COPY packages/oidc-caep-risc-nodejs/tsconfig.json packages/oidc-caep-risc-nodejs/
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 RUN npm run build -w packages/oidc-caep-risc-nodejs
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the demo stage copies dist alone; no other package's install scripts run.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The unit suite. `docker build --target test .` runs it. The demo stage does not depend on it.
 FROM build AS test
@@ -42,6 +46,7 @@ COPY demo/package.json demo/
 RUN apk add --no-cache git \
  && npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/oidc-caep-risc-nodejs/dist packages/oidc-caep-risc-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 # configure-iya-sts.ts imports the library source; Node runs that file as it is.
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts listener CA trust
