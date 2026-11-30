@@ -36,7 +36,7 @@ npm start
 
 - **Sign in with OpenID Connect.** The button goes to `/login`, which redirects to the provider with `response_type=code` and a PKCE challenge. The provider comes back to `/callback`, and the server answers 303 to `/u/<account>/` so the code is not left in the address bar.
 - **Add another account.** That sign-in sends `prompt=login`, so the provider does not silently reuse the first person.
-- **Two tabs, two people.** Each account has its own URL. Ending one does not change the other tab.
+- **Two tabs, two people.** Each account has its own URL. Ending one does not change the other tab. When the browser already has an account signed in, two tabs that finish their sign-ins at the same moment both join it. In a browser with nobody signed in yet, two sign-ins that finish at the same moment keep one person; the other tab says so and asks for that sign-in again, and no session is kept for that person. Each sign-in gives the browser's account list a new cookie value, so a value from before it reaches nothing, and a sign-in that comes back to a different account list from the one it started from is refused.
 - **CAEP & RISC events.** The events tab follows this account only. The stream is the application's, polled with a token from the client-credentials grant (`ssf.manage`), DPoP-bound with a proof on every call when the provider offers DPoP (iya-sts does). Change the person's password, sign them out at the provider, or disable the account, and the tab updates.
 - **Sign out of this account**, or of every account in this browser. That is local. The provider session is left to the CAEP events, and to `endSessionUrl` if you call it yourself.
 
