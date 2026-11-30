@@ -125,6 +125,17 @@ A 400 `use_dpop_nonce` from the authorization server, or a 401 with `WWW-Authent
 
 The default store is this process's memory (`MemoryTokenStore`). A `TokenStore` (`get`, `set`, `delete`, each may return a promise) can replace it, for a store shared by several processes. A shared store should also share the DPoP key (`dpopKey`), since cached DPoP tokens are bound to it.
 
+Concurrent calls for one session share one refresh: fifty requests that each call `accessToken(session)` while the token is about to expire send one refresh request and get the same new token. A refresh never brings a session back: if `removeSession(session)` runs while the refresh is out, the renewed tokens are discarded and that call throws, and if a newer sign-in has replaced the entry meanwhile, the newer one is kept. This coordination is per process. With a `TokenStore` shared by several processes, two processes can each refresh the same session at about the same time, and a provider that rotates refresh tokens may then refuse the second; a removal in one process does not cancel a refresh running in another, which can write the session back after it was deleted. An application that runs several processes against one store should route a session's requests to one process, or give the store a conditional write (write only if the entry is still the one read) and a lock per session.
+
+## Thread safety and several users
+
+Node runs one thread per process, and concurrent requests interleave at each `await`. The library is written for that:
+
+- **One `RelyingParty` per application**, created once at start and shared by every request. `authorize`, `complete`, `accessToken`, `refresh`, `userinfo`, `fetchResource`, `clientCredentials` and `signalsRequest` may run concurrently for any number of people. Per-person state lives in the session cache, keyed by the application's session id. The JWKS fetch, the client-credentials token (per scope) and each session's refresh are single-flight: concurrent callers share the one request in flight. An authorization code is recorded before the token request, so the same callback delivered twice at once is exchanged once.
+- **One `SignalsReceiver` per application**, shared by every request. `track` and `untrack` may run concurrently, also for the same person: the Add Subject and Remove Subject calls for one subject are queued and each decides from the sessions tracked when it runs, so the stream names a person exactly while they have a session. `start()` may be called more than once at once (one stream, one poll loop); `stop()` ends the poll loop, including one whose poll is in flight, and a later `start()` starts one loop again.
+- **Per browser, kept by the application**: the `Transaction` from `authorize()` (one per sign-in, consumed by one callback), the application's session id, and whatever maps a browser to its sessions. Never keep the signed-in person in a process-wide variable.
+- `MemoryTokenStore` and `MemorySessionIndex` are safe to share within one process. A store or index shared between processes must be safe for concurrent use itself.
+
 `endSessionUrl` builds the RP-initiated logout URL when the provider advertises `end_session_endpoint`. The demo signs out of the application locally and leaves that URL to the caller.
 
 ## Shared Signals
