@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { finishConfig, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, resolveConfig, subjectId, subjectProperties, wantsEvents } from '../src/index.ts';
+import { finishConfig, POLICIES_CHANGED_EVENT, RelyingParty, resolveConfig, subjectId, subjectProperties, wantsEvents } from '../src/index.ts';
 import { buildEmbeddedPep, PepDecision } from '../src/pep.ts';
 import { DpopSigner } from '../src/dpop.ts';
 import type { ProviderMetadata } from '../src/discovery.ts';
@@ -95,13 +95,14 @@ describe('the embedded PEP', () => {
     }), /pep must be an object/);
   });
 
-  it('builds no PEP without a section, and decide then refuses', async () => {
+  it('builds no PEP without a section, and decide is then Unavailable, a 403', async () => {
     const rp = await RelyingParty.create(configured());
     assert.equal(rp.pep, null);
-    await assert.rejects(
-      () => rp.decide(login, { action: 'read', resourceType: 'order', resourceId: '42' }),
-      (err: OidcError) => err instanceof OidcError && err.code === 'config' && err.message === 'no pep section is configured',
-    );
+    const decision = await rp.decide(login, { action: 'read', resourceType: 'order', resourceId: '42' });
+    assert.equal(decision.kind(), 'Unavailable');
+    assert.equal(decision.isPermit(), false);
+    assert.equal(decision.httpStatus(), 403);
+    assert.equal(decision.why(), 'no pep section is configured');
   });
 
   it('refuses shared thumbprints before importing iya-pep, and runs the installed PEP when the keys differ', { timeout: 30_000 }, async () => {
@@ -159,6 +160,17 @@ describe('the embedded PEP', () => {
       assert.equal(after.decisions, 1);
       assert.equal(after.unavailable, 1);
       assert.equal(after.holdsPolicy, false);
+      // An exception while deciding is a fault: Unavailable, never a Deny.
+      const throwing = {
+        get email(): string {
+          throw new Error('userinfo could not be read');
+        },
+      };
+      const faulted = await pep.decide(login, { action: 'read', resourceType: 'order', resourceId: '42' }, throwing);
+      assert.equal(faulted.kind(), 'Unavailable');
+      assert.equal(faulted.isPermit(), false);
+      assert.equal(faulted.httpStatus(), 403);
+      assert.match(faulted.why(), /userinfo could not be read/);
     } finally {
       await pep?.stop();
     }

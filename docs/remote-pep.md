@@ -172,9 +172,9 @@ Only the properties the catalogue declares are sent.
 
 **Signed out.** Ask whether the person is signed in (the demo answers 401, heading `Sign in first`) before you call `decide`. A session the receiver has ended is gone from the demo's own session, and the next request is that 401.
 
-**Without a `pep` section**, `rp.pep` is null and `decide` throws `OidcError` with code `config` and message `no pep section is configured`. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide`.
+**Without a `pep` section**, `rp.pep` is null and `decide` answers `Unavailable` (`httpStatus()` 403) with `why()` `no pep section is configured`. It never throws. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide`.
 
-**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault is a non-permit (`httpStatus()` 403). `kind()` is `Permit`, `Deny`, or `Unavailable`; `httpStatus()` stays 403 for both of the refusals.
+**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault (an exception included) is `Unavailable` (`httpStatus()` 403). `kind()` is `Permit`, `Deny`, or `Unavailable`; `httpStatus()` stays 403 for both of the refusals.
 
 ### Obligations
 
