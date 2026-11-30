@@ -324,7 +324,7 @@ export function planFor(files: DemoFiles, base: string, testUser: string): Call[
       why: `register ${files.clientId}`,
       body: {
         identifier: files.clientId,
-        name: 'oidc-caep-risc-nodejs demo',
+        name: 'oidc-caep-risc demo',
         protocols: ['oauth2', 'oidc'],
         fields,
       },

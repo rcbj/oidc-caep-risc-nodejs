@@ -48,7 +48,7 @@ describe('configure-iya-sts', () => {
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     const body = create.body as { identifier: string; name: string; protocols: string[]; fields: Record<string, unknown> };
     assert.equal(body.identifier, 'oidc-caep-risc-demo');
-    assert.equal(body.name, 'oidc-caep-risc-nodejs demo');
+    assert.equal(body.name, 'oidc-caep-risc demo');
     assert.deepEqual(body.protocols, ['oauth2', 'oidc']);
     assert.equal('oauthClientSecret' in body.fields, false);
     assert.deepEqual(body.fields.oauthGrantType, [...GRANTS]);
