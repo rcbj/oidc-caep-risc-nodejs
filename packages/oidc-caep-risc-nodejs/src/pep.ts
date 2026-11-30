@@ -46,7 +46,7 @@ export interface Decision {
 export type PepDecision = Decision;
 
 /** The iya-pep commit this library is built and tested with, and the install that enables the PEP. */
-export const IYA_PEP_PACKAGE = 'github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34';
+export const IYA_PEP_PACKAGE = 'github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e';
 
 /** The refusal of a pep section when iya-pep is not installed. */
 export const PEP_NOT_INSTALLED =

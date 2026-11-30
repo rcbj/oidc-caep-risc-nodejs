@@ -103,17 +103,17 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 The embedded PEP is optional, as the `pep` feature is in the Rust library. `iya-pep` is an **optional peer dependency** of `oidc-caep-risc-nodejs`, pinned to one commit, never a branch:
 
 ```json
-"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34" },
+"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e" },
 "peerDependenciesMeta": { "iya-pep": { "optional": true } }
 ```
 
 npm does not install an optional peer, so an application without a `pep` section never fetches it, and the library builds and runs without it. To enable the PEP, install that commit in the application:
 
 ```bash
-npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+npm install github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e
 ```
 
-A `pep` section without the package installed is refused at `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`. The same spec is in `devDependencies` (this repository's tests run against it) and in the demo's `dependencies` (the demo image runs the PEP); `package-lock.json` resolves all three to that commit. The images install with `--ignore-scripts`, which skips the package's `prepare`, so `scripts/ensure-iya-pep.mjs` builds its `dist` for them.
+A `pep` section without the package installed is refused at `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e`. The same spec is in `devDependencies` (this repository's tests run against it) and in the demo's `dependencies` (the demo image runs the PEP); `package-lock.json` resolves all three to that commit. The images install with `--ignore-scripts`, which skips the package's `prepare`, so `scripts/ensure-iya-pep.mjs` builds its `dist` for them.
 
 The package is not on npm yet. Do not merge this library's PEP work to `main` until it is. `develop` may be ahead of `main`. Publishing stays main-only.
 
@@ -249,7 +249,7 @@ The PEP has credentials of its own, separate from the application's (the client 
 | A refusal although the policy should permit | The policy reads a claim that has no catalogue row, so it never arrives (step 4). Or a permit carried an obligation type missing from `supportedObligations`. |
 | Policy changes take minutes to apply (`local`) | The stream is `requested` but the event never arrives, so only the `fallbackPollMs` poll brings the change. The stream doesn't carry the event: check the console's *policy-change events* column, `ssfAllowedEvents` (step 6), and `onError` for a refused stream update. |
 | The configuration is refused for the assertion key | It is one of this library's own keys. The PEP needs a key of its own. |
-| `pep is configured, and the iya-pep package is not installed` | The application has a `pep` section and has not installed the optional peer: `npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`. |
+| `pep is configured, and the iya-pep package is not installed` | The application has a `pep` section and has not installed the optional peer: `npm install github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e`. |
 
 ## The demo
 
