@@ -6,7 +6,7 @@ title: Running the demo
 
 The demo is a traditional web application. The server renders the pages. The browser holds a session cookie, not tokens. It is the same shape as the [saml2-sp-nodejs](https://github.com/rcbj/saml2-sp-nodejs) demo: several accounts in one browser, an identity tab, a CAEP and RISC tab, a live event stream, verify, clear, sign-out of one account, and sign-out of all of them.
 
-The heading and the account list show the directory username (UserInfo `preferred_username`, the uid). The identity tab still shows the subject. Shared Signals match the subject.
+The heading and the account list show the directory username from UserInfo (the `username` claim, else `preferred_username`, else the email, else the subject). The identity tab still shows the subject. Shared Signals match the subject. When `demo/oidc.json` has a `pep` section, the top bar also links Attribute-protected and Order 42. See [Using the iya-sts Remote PEP](remote-pep.md).
 
 ## With iya-sts
 

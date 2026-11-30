@@ -29,8 +29,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { send } from '../packages/oidc-caep-risc-nodejs/src/http.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
@@ -45,12 +46,66 @@ export const SSF_ROLES = [
 
 export const GRANTS = ['authorization_code', 'refresh_token', 'client_credentials'] as const;
 
+export const PEP_MODES = ['central', 'local'] as const;
+export const PEP_NAME = 'pep-oidc-demo';
+/** Beside the configuration file: demo/generated/pep-key.pem when the file is demo/oidc.json. */
+export const PEP_KEY = 'generated/pep-key.pem';
+/** What the pep section names. The demo process's cwd is the repository (or /app in the image). */
+export const PEP_KEY_IN_SECTION = 'demo/generated/pep-key.pem';
+export const PEP_GROUP = 'remote-peps';
+export const PEP_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
+export const ACR_ATTRIBUTE = 'urn:example:acr';
+export const TEST_ATTRIBUTE = 'attr1';
+export const TEST_ATTRIBUTE_VALUE = 'abc123';
+export const TEST_ATTRIBUTE_ID = `urn:sts:xacml:attribute:${TEST_ATTRIBUTE}`;
+export const ATTRIBUTE_PROTECTED = 'attribute-protected';
+/** Rewritten only while the application's PolicyId is one of these. */
+export const OWN_POLICY_IDS = ['urn:example:pepdemo-orders'] as const;
+
+/**
+ * ALFA for the demo application's own policy. read on an order is `readEffect` (permit also needs
+ * an acr). read on attribute-protected is permitted when attr1 is abc123. Anything else is denied.
+ */
+export function ordersPolicy(namespace = 'pepdemo', readEffect = 'permit'): string {
+  const condition = readEffect === 'permit' ? '            condition integerGreaterThan(stringBagSize(acr), 0)\n' : '';
+  return (
+    `namespace ${namespace} {\n`
+    + '    attribute act { category = actionCat\n'
+    + '        id = "urn:oasis:names:tc:xacml:1.0:action:action-id" type = string }\n'
+    + '    attribute rtype { category = resourceCat\n'
+    + '        id = "urn:sts:xacml:authzen:resource-type" type = string }\n'
+    + `    attribute acr { category = subjectCat id = "${ACR_ATTRIBUTE}" type = string }\n`
+    + `    attribute ${TEST_ATTRIBUTE} { category = subjectCat id = "${TEST_ATTRIBUTE_ID}" type = string }\n`
+    + `    policy ${namespace}Orders {\n`
+    + `        id = "urn:example:${namespace}-orders"\n`
+    + '        apply firstApplicable\n'
+    + '        rule readOrder {\n'
+    + `            ${readEffect}\n`
+    + '            target clause act == "read"\n'
+    + '            target clause rtype == "order"\n'
+    + condition
+    + '        }\n'
+    + '        rule readAttributeProtected {\n'
+    + '            permit\n'
+    + '            target clause act == "read"\n'
+    + `            target clause rtype == "${ATTRIBUTE_PROTECTED}"\n`
+    + `            target clause ${TEST_ATTRIBUTE} == "${TEST_ATTRIBUTE_VALUE}"\n`
+    + '        }\n'
+    + '        rule otherwise {\n'
+    + '            deny\n'
+    + '        }\n'
+    + '    }\n'
+    + '}\n'
+  );
+}
+
 /** The realm setting that lets one browser hold several signed-in people. */
 export const MULTIPLE_ACCOUNTS = { key: 'authn.multipleAccounts', value: true } as const;
 
 export function usage(): string {
   return `Usage: node scripts/configure-iya-sts.ts [--config path] [--idp url] [--public-url url]
-                                        [--test-user name | --no-test-user] [--dry-run]
+                                        [--test-user name | --no-test-user]
+                                        [--pep [local|central]] [--pep-name name] [--dry-run]
 
   --config        The demo's OpenID Connect configuration (default: demo/oidc.json)
   --idp           iya-sts's base URL; the realm's, e.g. https://host/realm/acme, for a trust realm
@@ -61,9 +116,19 @@ export function usage(): string {
   --test-user     The test user to create (default: oidc-demo-user). Its password is
                   $OIDC_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<user>.password (mode 0600); only that path is printed. With that
-                  variable set, an existing user's password is replaced.
+                  variable set, an existing user's password is replaced. The test user is given
+                  attr1=abc123 (the realm's custom attribute, defined with an admin:security token),
+                  which GET /attribute-protected is decided on.
   --no-test-user  Do not create a test user.
-  --dry-run       Print what would be done, and send nothing. Does not write a secret.
+  --pep [MODE]    Also set up the embedded PEP in this mode, local (the default: it caches the
+                  application's policies and decides in process) or central: its service account,
+                  its key (generated/pep-key.pem beside the configuration, 0600, made here and never
+                  printed), the key certified and bound to the demo's application, the catalogue row
+                  subject.acr, the application's own policy, and a pep section written into the
+                  configuration. Run it again to switch modes: an existing key and account are kept,
+                  and the script's own policy is written again; any other policy is left alone.
+  --pep-name      The PEP's service account (default: pep-oidc-demo).
+  --dry-run       Print what would be done, and send nothing. Does not write a secret or a key.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.`;
 }
@@ -75,6 +140,9 @@ export interface Args {
   /** Set when --public-url or PUBLIC_URL was given. The default does not count. */
   publicUrlGiven: boolean;
   testUser: string;
+  /** Empty unless --pep was given. A bare --pep is local. */
+  pep: '' | 'local' | 'central';
+  pepName: string;
   dryRun: boolean;
   help: boolean;
   /** Set when --idp was given, so the file's metadata URL does not replace it. */
@@ -88,6 +156,8 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/+$/, ''),
     publicUrlGiven: Boolean(env.PUBLIC_URL),
     testUser: 'oidc-demo-user',
+    pep: '',
+    pepName: PEP_NAME,
     dryRun: false,
     help: false,
     idpGiven: Boolean(env.IYA_STS_URL),
@@ -110,7 +180,18 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     }
     else if (arg === '--test-user') out.testUser = value().trim();
     else if (arg === '--no-test-user') out.testUser = '';
-    else if (arg === '--dry-run') out.dryRun = true;
+    else if (arg === '--pep') {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) out.pep = 'local';
+      else {
+        i += 1;
+        out.pep = next.trim() as Args['pep'];
+      }
+      if (out.pep !== 'local' && out.pep !== 'central') throw new Error(`--pep must be central or local, not ${out.pep}`);
+    } else if (arg === '--pep-name') {
+      out.pepName = value().trim();
+      if (!out.pepName) throw new Error('--pep-name is empty');
+    } else if (arg === '--dry-run') out.dryRun = true;
     else throw new Error(`Unknown argument ${arg}\n${usage()}`);
   }
   if (out.idp) {
@@ -297,6 +378,36 @@ export function planFor(files: DemoFiles, base: string, testUser: string): Call[
   return calls;
 }
 
+/** What --pep does, for --dry-run. No key is made and no request leaves here. */
+export function pepPlan(files: DemoFiles, base: string, name: string, mode: string): string[] {
+  const app = files.clientId;
+  return [
+    `GET  ${base}/admin-api/users?user=${name}  # create the service account unless it exists`,
+    `POST ${base}/admin-api/users/create  # ${name}: a service account, owned by admin-write, no credential`,
+    `POST ${base}/admin-api/groups/add-member  # ${name} in ${PEP_GROUP}`,
+    `# make a P-256 key in ${PEP_KEY} beside the configuration (0600) unless one is there`,
+    `POST ${base}/admin-api/xacml/issue-pep-credential  # its certificate request, bound to ${app} (a new key or account)`,
+    `POST ${base}/admin-api/xacml/set-pep-application  # or, with both kept, the binding to ${app} again`,
+    `POST ${base}/admin-api/xacml/authzen/set-attribute  # subject.acr -> ${ACR_ATTRIBUTE}`,
+    `POST ${base}/admin-api/applications/fga-create-policy  # ${app}'s own policy, unless it has one`,
+    `POST ${base}/admin-api/xacml/import-alfa  # the demo policy into it (when ${app} enforces none yet, or this script's own)`,
+    `POST ${base}/admin-api/applications/fga-enable  # ${app} enforces fine-grained authorization`,
+    `POST ${base}/admin-api/applications/add  # ${PEP_EVENT} in ssfAllowedEvents, only if ${app} restricts them`,
+    `# write "pep": {"name": "${name}", "mode": "${mode}", "assertionKey": "${PEP_KEY_IN_SECTION}"} into the configuration`,
+  ];
+}
+
+/** The pep section: name, mode and the key's path. Any other member stays. */
+export function writePepSection(configPath: string, name: string, mode: string): void {
+  const raw = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  const section = raw.pep && typeof raw.pep === 'object' && !Array.isArray(raw.pep) ? { ...(raw.pep as Record<string, unknown>) } : {};
+  section.name = name;
+  section.mode = mode;
+  section.assertionKey = PEP_KEY_IN_SECTION;
+  raw.pep = section;
+  writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
+}
+
 async function json(url: string, ca: string | undefined, init: { method?: string; headers?: Record<string, string>; body?: string }) {
   const answer = await send(url, init, ca ? { ca } : {}, 'config');
   let body: Record<string, unknown> = {};
@@ -311,8 +422,8 @@ async function json(url: string, ca: string | undefined, init: { method?: string
 
 const errorsOf = (body: Record<string, unknown>) => ([] as unknown[]).concat(body.errors ?? []).map(String);
 
-async function mintAdminToken(base: string, ca: string | undefined, secret: string): Promise<string> {
-  const form = new URLSearchParams({ grant_type: 'client_credentials', scope: 'admin:read admin:write', resource: `${base}/admin-api` });
+async function mintAdminToken(base: string, ca: string | undefined, secret: string, scope = 'admin:read admin:write'): Promise<string> {
+  const form = new URLSearchParams({ grant_type: 'client_credentials', scope, resource: `${base}/admin-api` });
   const reply = await json(`${base}/oauth2/token`, ca, {
     method: 'POST',
     headers: {
@@ -397,6 +508,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     for (const call of planFor(files, base, args.testUser)) {
       console.log(`${call.method} ${call.path}  # ${call.when}: ${call.why}\n${JSON.stringify(call.body ?? {}, null, 2)}`);
     }
+    if (args.pep) {
+      for (const line of pepPlan(files, base, args.pepName, args.pep)) console.log(line);
+    }
     return;
   }
 
@@ -415,15 +529,19 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const adminSecret = process.env.ADMIN_API_CLIENT_SECRET || process.env.STS_ADMIN_API_CLIENT_SECRET || '';
   if (!adminSecret) throw new Error('neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.');
   const token = await mintAdminToken(base, ca, adminSecret);
-  const api = (path: string, body: unknown, method = 'POST') => json(`${base}/admin-api${path}`, ca, {
-    method,
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
+  let securityToken = '';
+  const api = async (path: string, body: unknown, method = 'POST', security = false) => {
+    if (security && !securityToken) securityToken = await mintAdminToken(base, ca, adminSecret, 'admin:read admin:security');
+    return json(`${base}/admin-api${path}`, ca, {
+      method,
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${security ? securityToken : token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  };
 
   const minted = !onDisk;
   const secret = onDisk || randomBytes(32).toString('base64url');
@@ -488,12 +606,153 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const group = (call.body as { group?: string }).group;
       console.log(`${args.testUser} ${added.body.changed === false ? 'was already' : 'is now'} in ${group}.`);
     }
+    await setTestAttribute(api, args.testUser);
   }
+  if (args.pep) await setupPep(api, files, args.config, args.pepName, args.pep);
   console.log(`client_id: ${files.clientId}`);
   console.log(`metadata:  ${files.metadataUrl}`);
   console.log(`redirect:  ${files.redirectUri}`);
   console.log(`auth:      ${files.tokenEndpointAuthMethod}`);
+  if (args.pep) console.log(`pep:       ${args.pepName}, ${args.pep} (GET /orders/42 needs a sign-in with an acr; POST is denied)`);
   console.log('Done. Start the demo with: docker compose up --build');
+}
+
+type Api = (path: string, body: unknown, method?: string, security?: boolean) => Promise<{ status: number; body: Record<string, unknown> }>;
+
+function accepted(answer: { status: number; body: Record<string, unknown> }, what: string, allow = ''): boolean {
+  if (answer.status === 200 && answer.body.ok !== false) return true;
+  const words = `${errorsOf(answer.body).join(' ')} ${String(answer.body.why ?? '')}`.toLowerCase();
+  if (allow && words.includes(allow)) return false;
+  throw new Error(`${what}: refused (${answer.status}): ${JSON.stringify(answer.body).slice(0, 400)}`);
+}
+
+/** Define attr1 with an admin:security token and set the test user's value. A Security Administrator refusal is not fatal. */
+async function setTestAttribute(api: Api, user: string): Promise<boolean> {
+  let defined: { status: number; body: Record<string, unknown> };
+  try {
+    defined = await api('/policies/define-person-attribute', {
+      name: TEST_ATTRIBUTE, label: 'Attribute 1', syntax: 'string', multiValued: false,
+      description: 'The demo\'s attribute-protected resource is permitted when this is abc123.',
+    }, 'POST', true);
+  } catch (err) {
+    const message = (err as Error).message;
+    if (!message.includes('403') || !message.toLowerCase().includes('security administrator')) throw err;
+    defined = { status: 403, body: { errors: ['Only a Security Administrator may make this change'] } };
+  }
+  const words = errorsOf(defined.body).join(' ').toLowerCase();
+  const notAllowed = defined.status === 403 && words.includes('security administrator');
+  if (!notAllowed && !(defined.status === 200 && defined.body.ok !== false)) {
+    if (!words.includes('already') && !words.includes('exists')) {
+      throw new Error(`defining the custom attribute ${TEST_ATTRIBUTE}: refused (${defined.status}): ${JSON.stringify(defined.body).slice(0, 400)}`);
+    }
+  }
+  let answered: { status: number; body: Record<string, unknown> };
+  try {
+    answered = await api('/users/set-attribute', { user, attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
+  } catch (err) {
+    answered = { status: 0, body: { errors: [(err as Error).message] } };
+  }
+  if (answered.status === 200 && answered.body.ok !== false) {
+    console.log(`${user} has ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE} (a custom attribute of the realm).`);
+    return true;
+  }
+  if (notAllowed) {
+    console.log(`The custom attribute ${TEST_ATTRIBUTE} is not defined, and this credential cannot define it:`);
+    console.log('sts-api-client no longer holds SECURITY_ADMIN here (iya-sts seeds it there; an operator took it');
+    console.log('out). Put it back on Roles, or sign in to the console as a Security Administrator');
+    console.log('(the bootstrap administrator is), open Directory > Policies > Attribute policy > Custom');
+    console.log(`attributes, and add ${TEST_ATTRIBUTE} (label "Attribute 1", syntax string, one value). Then run`);
+    console.log(`this script again to give ${user} ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}.`);
+  } else {
+    console.log(`${user} does not have ${TEST_ATTRIBUTE} yet: ${errorsOf(answered.body).join(' ').slice(0, 300)}`);
+  }
+  return false;
+}
+
+/** A P-256 key made here with openssl, created 0600. The key is never printed. */
+function makePepKey(keyFile: string): void {
+  mkdirSync(dirname(keyFile), { recursive: true });
+  try {
+    execFileSync('openssl', ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyFile], { stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch {
+    throw new Error('openssl could not make the PEP\'s key (is openssl installed?)');
+  }
+  chmodSync(keyFile, 0o600);
+}
+
+/** The key's certificate request, the only thing about it that is sent. */
+function pepCsr(keyFile: string, name: string): string {
+  const work = join(tmpdir(), `oidc-pep-csr-${process.pid}`);
+  mkdirSync(work, { recursive: true });
+  const csr = join(work, 'pep.csr');
+  try {
+    execFileSync('openssl', ['req', '-new', '-key', keyFile, '-subj', `/CN=${name}`, '-out', csr], { stdio: ['ignore', 'ignore', 'pipe'] });
+    return readFileSync(csr, 'utf8');
+  } catch {
+    throw new Error('openssl could not make the PEP\'s certificate request from its key');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** docs/remote-pep.md steps 2 to 6. An account, a key and a foreign policy already there are kept. */
+async function setupPep(api: Api, files: DemoFiles, configPath: string, name: string, mode: string): Promise<void> {
+  const app = files.clientId;
+  const found = await api(`/users?user=${encodeURIComponent(name)}`, undefined, 'GET');
+  const madeAccount = found.body.known !== true;
+  if (madeAccount) {
+    accepted(await api('/users/create', {
+      username: name, invent: false, credential: 'none', serviceAccount: true,
+      owners: ['admin-write'], attributes: { cn: name, displayName: name },
+    }), `creating the service account ${name}`);
+    console.log(`Created the PEP's service account ${name}.`);
+  } else {
+    console.log(`The PEP's service account ${name} already exists.`);
+  }
+  accepted(await api('/groups/add-member', { group: PEP_GROUP, member: name }), `adding ${name} to ${PEP_GROUP}`);
+  const keyFile = resolve(dirname(configPath), PEP_KEY);
+  const madeKey = !existsSync(keyFile);
+  if (madeKey) {
+    makePepKey(keyFile);
+    console.log(`Generated the PEP's P-256 key in ${keyFile} (readable by you only).`);
+  }
+  if (madeKey || madeAccount) {
+    accepted(await api('/xacml/issue-pep-credential', { name, csr: pepCsr(keyFile, name), application: app }), 'certifying the PEP\'s key');
+    console.log(`Certified the PEP's key and bound ${name} to ${app}.`);
+  } else {
+    accepted(await api('/xacml/set-pep-application', { name, application: app }), `binding ${name} to ${app}`);
+    console.log(`Kept the PEP's key; ${name} is bound to ${app}.`);
+  }
+  accepted(await api('/xacml/authzen/set-attribute', { object: 'subject', property: 'acr', attributeId: ACR_ATTRIBUTE }), 'the catalogue row subject.acr');
+  let page = ((await api(`/applications?application=${encodeURIComponent(app)}`, undefined, 'GET')).body.page ?? {}) as Record<string, unknown>;
+  let fga = (page.fga ?? {}) as Record<string, unknown>;
+  const policyOf = (value: Record<string, unknown>) => (value.policy ?? {}) as Record<string, unknown>;
+  let currentId = String(policyOf(fga).policyId ?? '');
+  if (fga.enforced === true && !OWN_POLICY_IDS.includes(currentId as typeof OWN_POLICY_IDS[number])) {
+    console.log(`${app} already enforces a policy of its own (${currentId || 'unnamed'}); it is left as it is.`);
+  } else if (fga.enforced === true) {
+    const policy = String(policyOf(fga).name ?? '');
+    accepted(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    console.log(`${app} enforces this script's policy ${policy}; it now holds the current version.`);
+  } else {
+    accepted(await api('/applications/fga-create-policy', { application: app }), `${app}'s own policy`, 'already');
+    page = ((await api(`/applications?application=${encodeURIComponent(app)}`, undefined, 'GET')).body.page ?? {}) as Record<string, unknown>;
+    fga = (page.fga ?? {}) as Record<string, unknown>;
+    const policy = String(policyOf(fga).name ?? fga.reference ?? '');
+    if (!policy) throw new Error(`${app}'s page names no policy of its own: ${JSON.stringify(fga).slice(0, 300)}`);
+    accepted(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    accepted(await api('/applications/fga-enable', { application: app }), `enforcing ${app}'s own policy`);
+    console.log(`${app} now enforces its own policy ${policy}: read on an order needs an acr; read on ${ATTRIBUTE_PROTECTED} needs ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}; anything else is denied.`);
+  }
+  const attributes = (page.attributes ?? {}) as Record<string, unknown>;
+  let allowed = attributes.ssfAllowedEvents ?? [];
+  if (typeof allowed === 'string') allowed = [allowed];
+  if (Array.isArray(allowed) && allowed.length && !allowed.map(String).includes(PEP_EVENT)) {
+    accepted(await api('/applications/add', { application: app, attribute: 'ssfAllowedEvents', value: PEP_EVENT }), 'letting pep-policies-changed through ssfAllowedEvents', 'already');
+    console.log(`Added ${PEP_EVENT} to ${app}'s ssfAllowedEvents.`);
+  }
+  writePepSection(configPath, name, mode);
+  console.log(`Wrote a ${mode} pep section into ${configPath}.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

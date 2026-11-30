@@ -53,6 +53,7 @@
     "node": ">=22.18.0"
   },
   "dependencies": {
+    "iya-pep": "github:rcbj/iya-pep-nodejs#develop",
     "jose": "^6.2.12"
   },
   "devDependencies": {

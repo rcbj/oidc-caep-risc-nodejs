@@ -14,7 +14,9 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/oidc-caep-risc-nodejs/package.json packages/oidc-caep-risc-nodejs/
 COPY demo/package.json demo/
-RUN npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep is a git dependency (github:rcbj/iya-pep-nodejs#develop). npm fetches it with git.
+RUN apk add --no-cache git \
+ && npm ci --workspaces --include-workspace-root --ignore-scripts
 COPY packages/oidc-caep-risc-nodejs/tsconfig.json packages/oidc-caep-risc-nodejs/
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 RUN npm run build -w packages/oidc-caep-risc-nodejs
@@ -37,7 +39,8 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/oidc-caep-risc-nodejs/package.json packages/oidc-caep-risc-nodejs/
 COPY demo/package.json demo/
-RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
+RUN apk add --no-cache git \
+ && npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/oidc-caep-risc-nodejs/dist packages/oidc-caep-risc-nodejs/dist
 # configure-iya-sts.ts imports the library source; Node runs that file as it is.
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src

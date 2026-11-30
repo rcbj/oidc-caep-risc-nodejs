@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { GRANTS, MULTIPLE_ACCOUNTS, SSF_ROLES, filesOf, parseArgs, planFor, realmOf, userAttributes } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
 
@@ -190,5 +190,30 @@ describe('configure-iya-sts', () => {
     } finally {
       await close(handshakeOnly);
     }
+  });
+
+  it('treats a bare --pep as local and prints the pep plan without a key', () => {
+    assert.equal(parseArgs(['--pep'], {}).pep, 'local');
+    assert.equal(parseArgs(['--pep', 'central'], {}).pep, 'central');
+    assert.equal(parseArgs(['--pep', 'local', '--pep-name', 'pep-other'], {}).pepName, 'pep-other');
+    assert.throws(() => parseArgs(['--pep', 'edge'], {}), /--pep must be central or local/);
+    const files = filesOf(config, 'http://localhost:3000');
+    const lines = pepPlan(files, 'https://localhost:8081', 'pep-oidc-demo', 'local');
+    assert.match(lines.join('\n'), /subject\.acr -> urn:example:acr/);
+    assert.match(lines.join('\n'), new RegExp(PEP_EVENT));
+    assert.match(lines.join('\n'), new RegExp(PEP_KEY_IN_SECTION.replaceAll('.', '\\.')));
+    assert.equal(lines.some((line) => /BEGIN|secret|password/i.test(line)), false);
+    assert.equal(planFor(files, 'https://localhost:8081', 'oidc-demo-user').some((call) => JSON.stringify(call.body).includes('attr1')), false);
+    const alfa = ordersPolicy();
+    assert.match(alfa, /id = "urn:example:pepdemo-orders"/);
+    assert.match(alfa, new RegExp(ACR_ATTRIBUTE));
+    assert.match(alfa, /attr1 == "abc123"/);
+    assert.match(ordersPolicy('pepdemolocked', 'deny'), /deny\n/);
+    const target = join(dir, 'with-pep.json');
+    writeFileSync(target, JSON.stringify({ clientId: 'app', keep: true }));
+    writePepSection(target, 'pep-oidc-demo', 'local');
+    const written = JSON.parse(readFileSync(target, 'utf8')) as { keep: boolean; pep: { name: string; mode: string; assertionKey: string } };
+    assert.equal(written.keep, true);
+    assert.deepEqual(written.pep, { name: 'pep-oidc-demo', mode: 'local', assertionKey: PEP_KEY_IN_SECTION });
   });
 });
