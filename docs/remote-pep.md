@@ -13,7 +13,7 @@ The PEP never permits by default. A decision is a permit or it is not, and anyth
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| Dependency | `iya-pep` (the library depends on it; a process with no `pep` section does not load it) | the same package |
+| Dependency | `iya-pep`, an optional peer dependency you install to enable the PEP (a process with no `pep` section does not load it) | the same package |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is a refusal, and a Permit cache (if on) is emptied | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -100,13 +100,22 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## The dependency
 
-`packages/oidc-caep-risc-nodejs/package.json` depends on `iya-pep` from `github:rcbj/iya-pep-nodejs#develop`. Do not add it to the demo: the demo imports this library, and the library loads the package only when a configuration has a `pep` section.
+The embedded PEP is optional, as the `pep` feature is in the Rust library. `iya-pep` is an **optional peer dependency** of `oidc-caep-risc-nodejs`, pinned to one commit, never a branch:
 
 ```json
-"iya-pep": "github:rcbj/iya-pep-nodejs#develop"
+"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34" },
+"peerDependenciesMeta": { "iya-pep": { "optional": true } }
 ```
 
-The package is not on npm yet. `npm install` fails until that branch is pushed. Do not merge this library's PEP work to `main` until `iya-pep` is on npm. `develop` may be ahead of `main`. Publishing stays main-only.
+npm does not install an optional peer, so an application without a `pep` section never fetches it, and the library builds and runs without it. To enable the PEP, install that commit in the application:
+
+```bash
+npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+```
+
+A `pep` section without the package installed is refused at `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`. The same spec is in `devDependencies` (this repository's tests run against it) and in the demo's `dependencies` (the demo image runs the PEP); `package-lock.json` resolves all three to that commit. The images install with `--ignore-scripts`, which skips the package's `prepare`, so `scripts/ensure-iya-pep.mjs` builds its `dist` for them.
+
+The package is not on npm yet. Do not merge this library's PEP work to `main` until it is. `develop` may be ahead of `main`. Publishing stays main-only.
 
 A section that names no `mode` is `local`. Both modes are in the one dependency. JSON members are camelCase.
 
@@ -172,9 +181,11 @@ Only the properties the catalogue declares are sent.
 
 **Signed out.** Ask whether the person is signed in (the demo answers 401, heading `Sign in first`) before you call `decide`. A session the receiver has ended is gone from the demo's own session, and the next request is that 401.
 
-**Without a `pep` section**, `rp.pep` is null and `decide` answers `Unavailable` (`httpStatus()` 403) with `why()` `no pep section is configured`. It never throws. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide`.
+**For a session id**, `rp.decideSession(sessionId, access, userinfo?)` decides for the sign-in `complete(..., { session })` cached. A session that ended (signed out with `removeSession`, a failed refresh, or a CAEP `session-revoked` the receiver acted on) has no subject: it is a `Deny`, `why` `no signed-in session`, and the PEP is not asked. As `decide_session` in the Rust library.
 
-**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault (an exception included) is `Unavailable` (`httpStatus()` 403). `kind()` is `Permit`, `Deny`, or `Unavailable`; `httpStatus()` stays 403 for both of the refusals.
+**Without a `pep` section**, `rp.pep` is null and `decide` answers `Unavailable` (`httpStatus()` 403) with `why` `no pep section is configured`. It never throws. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide`.
+
+**`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault (an exception included) is `Unavailable` (`httpStatus()` 403). The answer is `iya-pep`'s own `Decision`, re-exported as a type (`Decision`, and `PepDecision` as before), the same in all four Node.js libraries as `iya_pep::Decision` is in the Rust ones: `kind` is `Permit`, `Deny`, or `Unavailable`, `why`, `obligations` and `advice` are properties, and `isPermit()` and `httpStatus()` are methods. `httpStatus()` stays 403 for both of the refusals.
 
 ### Obligations
 
@@ -184,7 +195,7 @@ A permit can carry obligations, which your application must carry out before it 
 "pep": { "name": "pep-orders", "assertionKey": "pep-key.pem", "supportedObligations": ["step-up"] }
 ```
 
-`decision.obligations()` is the list the PEP returned. Read it before you serve a permit.
+`decision.obligations` is the list the PEP returned, each `{ id, kind, properties }`. Read it before you serve a permit.
 
 ## Receive policy-change events
 
@@ -215,7 +226,7 @@ The PEP has credentials of its own, separate from the application's (the client 
 - **The service account** (step 2): an account with no password, a member of `remote-peps`, named by `pep.name`. Tokens are issued to it, never to a person or the application.
 - **The key** (step 3): EC P-256 preferred (RSA 2048 or more accepted), made where the application runs; only its certificate request is sent. `issue-pep-credential` certifies it for the account and binds the PEP to the application. `pep.assertionKey` names its file (a path); keep the file 0600 and out of images.
 - **What it authenticates:** the PEP signs an RFC 7523 assertion (`iss` = `sub` = the account, `aud` the token endpoint, 120 s, a fresh `jti`) and gets a DPoP-bound access token as the remote-PEP client (`pep.clientId`, default `sts-remote-pep`), one per audience: `xacml:pep` (registration, heartbeat, the catalogue and policy pulls, the PIP), `xacml:pep-audit` (the decision records `local` ships), and `authzen:evaluate` (`central`'s evaluations). The same key signs every DPoP proof, so each token is bound to it. No token, key or proof is logged.
-- **Its own key:** `RelyingParty.create` refuses an assertion key that is the `private_key_jwt` key or the DPoP key, by JWK thumbprint. Shared, the holder of one credential would hold the other, iya-sts could not tell the PEP's calls from the application's, and rotating one would break the other.
+- **Its own key:** `RelyingParty.create` refuses an assertion key that is the `private_key_jwt` key or the DPoP key: it creates the PEP, compares the PEP's own `keyThumbprint()` with those keys' RFC 7638 thumbprints (the package's `pemThumbprint`), and does not start a PEP it refuses. Shared, the holder of one credential would hold the other, iya-sts could not tell the PEP's calls from the application's, and rotating one would break the other.
 - **Rotation:** see *Operate it* (a new key, `issue-pep-credential` with `revokePrevious: true`, then the file replaced; the PEP reads it again).
 
 ## Operate it
@@ -238,7 +249,7 @@ The PEP has credentials of its own, separate from the application's (the client 
 | A refusal although the policy should permit | The policy reads a claim that has no catalogue row, so it never arrives (step 4). Or a permit carried an obligation type missing from `supportedObligations`. |
 | Policy changes take minutes to apply (`local`) | The stream is `requested` but the event never arrives, so only the `fallbackPollMs` poll brings the change. The stream doesn't carry the event: check the console's *policy-change events* column, `ssfAllowedEvents` (step 6), and `onError` for a refused stream update. |
 | The configuration is refused for the assertion key | It is one of this library's own keys. The PEP needs a key of its own. |
-| `the iya-pep package is not installed` | The git dependency could not be fetched. `iya-pep` is not on npm yet. |
+| `pep is configured, and the iya-pep package is not installed` | The application has a `pep` section and has not installed the optional peer: `npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`. |
 
 ## The demo
 

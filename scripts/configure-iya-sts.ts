@@ -29,7 +29,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -669,15 +669,21 @@ async function setTestAttribute(api: Api, user: string): Promise<boolean> {
   return false;
 }
 
-/** A P-256 key made here with openssl, created 0600. The key is never printed. */
-function makePepKey(keyFile: string): void {
+/**
+ * A P-256 key made here with openssl, created 0600: the umask is 077 while openssl writes it (the
+ * child inherits it), so the key is never readable by anyone else, not even for a moment, as in the
+ * Rust library's script. The umask is restored after. The key is never printed.
+ */
+export function makePepKey(keyFile: string): void {
   mkdirSync(dirname(keyFile), { recursive: true });
+  const previous = process.umask(0o077);
   try {
     execFileSync('openssl', ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyFile], { stdio: ['ignore', 'ignore', 'pipe'] });
   } catch {
     throw new Error('openssl could not make the PEP\'s key (is openssl installed?)');
+  } finally {
+    process.umask(previous);
   }
-  chmodSync(keyFile, 0o600);
 }
 
 /** The key's certificate request, the only thing about it that is sent. */

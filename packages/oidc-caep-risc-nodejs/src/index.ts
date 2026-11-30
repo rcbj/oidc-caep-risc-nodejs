@@ -37,4 +37,4 @@ export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDI
 export type { SubjectRef } from './ssf/events.ts';
 export { POLICIES_CHANGED_EVENT, subjectId, subjectProperties, wantsEvents } from './pep-subject.ts';
 export type { PepLogin } from './pep-subject.ts';
-export type { AccessRequest, EmbeddedPep, PepDecision } from './pep.ts';
+export type { AccessRequest, Decision, EmbeddedPep, Obligation, PepDecision } from './pep.ts';

@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
 
@@ -215,5 +215,19 @@ describe('configure-iya-sts', () => {
     const written = JSON.parse(readFileSync(target, 'utf8')) as { keep: boolean; pep: { name: string; mode: string; assertionKey: string } };
     assert.equal(written.keep, true);
     assert.deepEqual(written.pep, { name: 'pep-oidc-demo', mode: 'local', assertionKey: PEP_KEY_IN_SECTION });
+  });
+
+  it('makes the PEP key 0600 under umask 077, and restores the umask', { skip: process.platform === 'win32' }, () => {
+    const keyDir = mkdtempSync(join(tmpdir(), 'oidc-pep-umask-'));
+    const before = process.umask(0o022);
+    try {
+      const keyFile = join(keyDir, 'generated', 'pep-key.pem');
+      makePepKey(keyFile);
+      assert.equal(statSync(keyFile).mode & 0o777, 0o600, 'created 0600, not chmod-ed after');
+      assert.match(readFileSync(keyFile, 'utf8'), /-----BEGIN PRIVATE KEY-----/);
+      assert.equal(process.umask(), 0o022, 'the umask is restored');
+    } finally {
+      process.umask(before);
+    }
   });
 });
