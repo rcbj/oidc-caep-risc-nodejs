@@ -8,7 +8,7 @@
 // show someone else.
 //
 //   GET  /                to the first account's page, or the sign-in page when nobody is signed in
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /login           the authorization request; ?add=1 adds another person (prompt=login);
 //                         ?account=<a> signs that person in again (prompt=login, login_hint, expected sub)
 //   GET  /callback        the redirect URI: exchanges the code, then 303 to that account's page
@@ -73,6 +73,7 @@ import {
   type OidcLogin, type SignalEvent, type Transaction,
 } from 'oidc-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -479,14 +480,6 @@ ${body}
 `;
 }
 
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
-}
-
 function member(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'object') {
@@ -563,6 +556,17 @@ function claimRows(login: OidcLogin): string {
   return rows.map(([name, value]) => `<tr><th>${esc(name)}</th><td>${esc(value)}</td></tr>`).join('');
 }
 
+/** The same object GET /live-status puts under pep, or nothing when no PEP is configured. */
+function pepForPage(rp: RelyingParty | undefined): unknown {
+  if (!rp?.pep) return undefined;
+  try {
+    return rp.pep.status();
+  } catch (err) {
+    console.warn(`pep status: ${logged(err)}`);
+    return { error: 'status could not be read' };
+  }
+}
+
 function home(session: Session | undefined, rp: RelyingParty | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
   accounts: Array<{ session: Session }> = [], gone?: string): string {
   if (session) {
@@ -574,6 +578,7 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
     const enforced = pepOn
       ? `<p><a href="${base}/attribute-protected">Attribute-protected</a> <a href="${base}/orders/42">Order 42</a></p>`
       : '';
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(rp)) : identity;
     return page('Signed in', `<h1>Signed in as ${esc(who(l))}</h1>
 ${enforced}
 ${accountBar(accounts, session)}
@@ -581,7 +586,7 @@ ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
 <script src="/app.js"></script>`, session);
   }
@@ -691,9 +696,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       console.warn(`relying party not ready: ${logged(err)}`);
       problem = 'The relying party is not configured yet (the reason is in the demo\'s log). Run the setup script (npm run configure-iya-sts).';
     }
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
     const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
       : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;

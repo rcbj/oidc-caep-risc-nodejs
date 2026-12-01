@@ -95,6 +95,19 @@ function finishTogether(b: Browser, paths: string[]): Promise<Response[]> {
 const subjectOf = async (b: Browser) => ((await (await b.get('/live-status')).json()) as { subject: string | null }).subject;
 const canOpen = async (b: Browser, account: string) => (await b.get(`/u/${account}/`, 'GET', false)).status === 200;
 
+function assertHomeTabs(page: string, account: string, active: 'identity' | 'events' | 'pep'): void {
+  const base = `/u/${account}`;
+  assert.ok(page.includes('<nav class="page-tabs" role="tablist" aria-label="Sections">'), 'tablist');
+  for (const id of ['identity', 'events', 'pep'] as const) {
+    const selected = id === active ? 'true' : 'false';
+    assert.ok(page.includes(`href="${base}/?tab=${id}" aria-selected="${selected}"`), `${id} ${selected}`);
+  }
+  assert.ok(page.includes('>Identity</a>'));
+  assert.ok(page.includes('CAEP &amp; RISC events <span class="count" id="signal-count">'));
+  assert.ok(page.includes('>Policy enforcement</a>'));
+  assert.ok(page.includes(`<div role="tabpanel" id="panel" data-base="${base}" data-tab="${active}"`), 'panel');
+}
+
 describe('the demo with several users at once', { concurrency: 1 }, () => {
   let stub: Stub;
   let transmitter: Transmitter;
@@ -139,6 +152,22 @@ describe('the demo with several users at once', { concurrency: 1 }, () => {
     child?.kill('SIGKILL');
     await stub.close();
     await transmitter.close();
+  });
+
+  it('the signed-in home has Identity, events, and policy tabs', async () => {
+    const b = new Browser(base);
+    const signed = await signIn(b, 'tab-ada');
+    assert.equal(signed.status, 303, log);
+    const home = await (await b.get(`/u/${signed.account}/`, 'GET', false)).text();
+    assertHomeTabs(home, signed.account, 'identity');
+    const events = await (await b.get(`/u/${signed.account}/?tab=events`, 'GET', false)).text();
+    assertHomeTabs(events, signed.account, 'events');
+    assert.match(events, /<h2>Event log<\/h2>/);
+    assert.doesNotMatch(events, /verification event requested/i);
+    const policy = await (await b.get(`/u/${signed.account}/?tab=pep`, 'GET', false)).text();
+    assertHomeTabs(policy, signed.account, 'pep');
+    assert.match(policy, /<h2>Policy enforcement<\/h2>/);
+    assert.match(policy, /No policy enforcement point is configured\./);
   });
 
   it(`signs ${N} people in at once in ${N} browsers, each to their own account, and one sign-out leaves the rest`, async () => {
@@ -203,6 +232,7 @@ describe('the demo with several users at once', { concurrency: 1 }, () => {
         assert.ok(await canOpen(view, kept), `round ${round}: the kept account, whichever response came last`);
         assert.equal(await subjectOf(view), people[keptAt], `round ${round}: only the kept person is signed in here`);
         const page = await (await view.get(`/u/${kept}/`, 'GET', false)).text();
+        assertHomeTabs(page, kept, 'identity');
         assert.doesNotMatch(page, new RegExp(`>${dropped}<`), `round ${round}: the other person is not in the account list`);
       }
       await until(async () => transmitter.subjects.has(people[keptAt]!), 'the kept person on the stream');

@@ -37,6 +37,7 @@ COPY VERSION VERSION
 COPY demo/oidc.json demo/oidc.json
 # scripts/demo-errors.test.ts starts the demo server itself.
 COPY demo/server.ts demo/server.ts
+COPY demo/sections.ts demo/sections.ts
 COPY demo/public demo/public
 RUN npm test
 
