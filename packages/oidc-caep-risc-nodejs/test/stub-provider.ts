@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { calculateJwkThumbprint, decodeProtectedHeader, importJWK, importSPKI, jwtVerify, type JWK } from 'jose';
 import type { RelyingParty, RelyingPartyConfig } from '../src/index.ts';
 
-export const CLIENT = 'oidc-caep-risc-demo';
+export const CLIENT = 'oidc-caep-risc-nodejs-demo';
 export const SECRET = 'test-secret';
 export const SCOPES = 'openid profile email offline_access ssf.read ssf.manage';
 

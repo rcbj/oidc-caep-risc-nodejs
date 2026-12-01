@@ -18,7 +18,7 @@ describe('configure-iya-sts', () => {
   const config = join(dir, 'oidc.json');
   writeFileSync(config, JSON.stringify({
     metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-    client_id: 'oidc-caep-risc-demo',
+    client_id: 'oidc-caep-risc-nodejs-demo',
     clientSecret: 'file:generated/client-secret',
     redirectUri: 'http://localhost:3000/callback',
     postLogoutRedirectUri: 'http://localhost:3000/',
@@ -30,7 +30,7 @@ describe('configure-iya-sts', () => {
 
   it('reads the file, and prefers its redirect URIs over --public-url', () => {
     const files = filesOf(config, 'http://other.example:9');
-    assert.equal(files.clientId, 'oidc-caep-risc-demo');
+    assert.equal(files.clientId, 'oidc-caep-risc-nodejs-demo');
     assert.equal(files.redirectUri, 'http://localhost:3000/callback');
     assert.equal(files.postLogoutRedirectUri, 'http://localhost:3000/');
     assert.equal(files.secretFile, join(dir, 'generated/client-secret'));
@@ -47,7 +47,7 @@ describe('configure-iya-sts', () => {
     assert.ok(create);
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     const body = create.body as { identifier: string; name: string; protocols: string[]; fields: Record<string, unknown> };
-    assert.equal(body.identifier, 'oidc-caep-risc-demo');
+    assert.equal(body.identifier, 'oidc-caep-risc-nodejs-demo');
     assert.equal(body.name, 'oidc-caep-risc-nodejs demo');
     assert.deepEqual(body.protocols, ['oauth2', 'oidc']);
     assert.equal('oauthClientSecret' in body.fields, false);
@@ -77,7 +77,7 @@ describe('configure-iya-sts', () => {
     const off = join(dir, 'off.json');
     writeFileSync(off, JSON.stringify({
       metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-      client_id: 'oidc-caep-risc-demo',
+      client_id: 'oidc-caep-risc-nodejs-demo',
       clientSecret: 'file:generated/client-secret',
       redirectUri: 'http://localhost:3000/callback',
       scopes: 'openid profile email offline_access ssf.read ssf.manage',
@@ -95,7 +95,7 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(allowed, ['openid', 'profile', 'email', 'offline_access']);
     writeFileSync(off, JSON.stringify({
       metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-      client_id: 'oidc-caep-risc-demo',
+      client_id: 'oidc-caep-risc-nodejs-demo',
       clientSecret: 'file:generated/client-secret',
       redirectUri: 'http://localhost:3000/callback',
       scopes: 'openid ssf.read ssf.manage',

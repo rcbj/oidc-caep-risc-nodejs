@@ -15,7 +15,7 @@ The token is minted the way iya-sts's own tools mint one: the seeded client `sts
 
 ## What it registers
 
-The application id is the file's `client_id` (`oidc-caep-risc-demo`). The protocols are `oauth2` and `oidc`. The fields are:
+The application id is the file's `client_id` (`oidc-caep-risc-nodejs-demo`). The protocols are `oauth2` and `oidc`. The fields are:
 
 | Field | Value |
 |---|---|
