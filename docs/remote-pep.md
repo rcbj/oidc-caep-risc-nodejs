@@ -253,6 +253,8 @@ The PEP has credentials of its own, separate from the application's (the client 
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 The demo protects two routes when `demo/oidc.json` has a `pep` section.
 
 Each page is decided for one signed-in account: `/u/<account>/orders/<id>` and `/u/<account>/attribute-protected` for the account a tab shows (the top bar links there), and the unscoped `/orders/<id>` and `/attribute-protected` for the browser's only account. With several accounts in the browser the unscoped page answers 300 with a link to each account's page rather than deciding for one of them. `GET /orders/<id>` (the id is the rest of the path, nonempty, no slash) is a read of resource type `order`. `HEAD` is a read too. Any other method on that path is `write`, which the demo's policy denies. `GET /attribute-protected` is a read of `attribute-protected` / `attr1`: the application's policy permits it when the person's directory attribute `attr1` is `abc123`, which the PEP asks iya-sts's PIP for (it is not in the ID token).
