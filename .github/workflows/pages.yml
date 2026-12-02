@@ -72,6 +72,9 @@ jobs:
                 -e "s#](LICENSE)#](${BLOB}/packages/oidc-caep-risc-nodejs/LICENSE)#g" \
                 packages/oidc-caep-risc-nodejs/README.md
           } > _site_src/reference.md
+          # docs/remote-pep.md is copied with the frame. Its README links become the reference page.
+          sed -e 's#](\.\./README\.md#](reference.md#g' _site_src/remote-pep.md > _site_src/remote-pep.md.new
+          mv _site_src/remote-pep.md.new _site_src/remote-pep.md
           if grep -nE '\]\(\.\./' _site_src/*.md; then
             echo "A link above points outside the site; rewrite it in this step." >&2
             exit 1
@@ -85,7 +88,7 @@ jobs:
 
       - name: Check the site
         run: |
-          for page in index.html guide.html signals.html reference.html configure.html demo.html development.html; do
+          for page in index.html guide.html signals.html reference.html configure.html remote-pep.html demo.html development.html; do
             [ -f "_site/$page" ] || { echo "_site/$page is missing." >&2; ls -la _site || true; exit 1; }
           done
 
