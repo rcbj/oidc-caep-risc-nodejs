@@ -4,9 +4,9 @@ title: Running the demo
 
 # Running the demo
 
-The demo is a traditional web application. The server renders the pages. The browser holds a session cookie, not tokens. It is the same shape as the [saml2-sp-nodejs](https://github.com/rcbj/saml2-sp-nodejs) demo: several accounts in one browser, an identity tab, a CAEP and RISC tab, a live event stream, verify, clear, sign-out of one account, and sign-out of all of them.
+The demo is a traditional web application. The server renders the pages. The browser holds a session cookie, not tokens. It is the same shape as the [saml2-sp-nodejs](https://github.com/rcbj/saml2-sp-nodejs) demo: several accounts in one browser, an Identity tab, a CAEP and RISC tab, a Policy enforcement tab, a live event stream, verify, clear, sign-out of one account, and sign-out of all of them.
 
-The heading and the account list show the directory username (UserInfo `preferred_username`, the uid). The identity tab still shows the subject. Shared Signals match the subject.
+The heading and the account list show the directory username from UserInfo (the `username` claim, else `preferred_username`, else the email, else the subject). The identity tab still shows the subject. Shared Signals match the subject. When `demo/oidc.json` has a `pep` section, the top bar also links Attribute-protected and Order 42. See [Using the iya-sts Remote PEP](remote-pep.md).
 
 ## With iya-sts
 
@@ -36,8 +36,9 @@ npm start
 
 - **Sign in with OpenID Connect.** The button goes to `/login`, which redirects to the provider with `response_type=code` and a PKCE challenge. The provider comes back to `/callback`, and the server answers 303 to `/u/<account>/` so the code is not left in the address bar.
 - **Add another account.** That sign-in sends `prompt=login`, so the provider does not silently reuse the first person.
-- **Two tabs, two people.** Each account has its own URL. Ending one does not change the other tab.
-- **CAEP & RISC events.** The events tab follows this account only. The stream is the application's, polled with a token from the client-credentials grant (`ssf.manage`), DPoP-bound with a proof on every call when the provider offers DPoP (iya-sts does). Change the person's password, sign them out at the provider, or disable the account, and the tab updates.
+- **Two tabs, two people.** Each account has its own URL. Ending one does not change the other tab. When the browser already has an account signed in, two tabs that finish their sign-ins at the same moment both join it. In a browser with nobody signed in yet, two sign-ins that finish at the same moment keep one person; the other tab says so and asks for that sign-in again, and no session is kept for that person. Each sign-in gives the browser's account list a new cookie value, so a value from before it reaches nothing, and a sign-in that comes back to a different account list from the one it started from is refused.
+- **CAEP & RISC events.** The events tab follows this account only. The button is **Request verification event**. The stream is the application's, polled with a token from the client-credentials grant (`ssf.manage`), DPoP-bound with a proof on every call when the provider offers DPoP (iya-sts does). Change the person's password, sign them out at the provider, or disable the account, and the tab updates.
+- **Policy enforcement.** Four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
 - **Sign out of this account**, or of every account in this browser. That is local. The provider session is left to the CAEP events, and to `endSessionUrl` if you call it yourself.
 
 The home page still loads when the client secret is missing. It says to run the setup script. `/healthz` does not need the provider.

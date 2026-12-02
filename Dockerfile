@@ -9,12 +9,20 @@
 # it is mounted at /app/demo/generated (docker-compose.yml). At start, the entrypoint refreshes the
 # chain into the file tlsCa names, unless TLS_CA_REFRESH=0.
 # 24.22.1: the 21 October 2026 security release, which fixes HTTP2Shell / Node2Shell (CVE-2026-111497).
-FROM node:26.13.0-alpine AS build
+FROM node:26.13.1-alpine AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/oidc-caep-risc-nodejs/package.json packages/oidc-caep-risc-nodejs/
 COPY demo/package.json demo/
-RUN npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep is an optional peer dependency pinned to a commit; the lockfile installs it (a dev dependency
+# of the library, a dependency of the demo). npm fetches it with git.
+RUN apk add --no-cache git \
+ && npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the demo stage copies dist alone; no other package's install scripts run. Before the library's
+# build, which reads iya-pep's types (src/pep.ts imports types only).
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/oidc-caep-risc-nodejs/tsconfig.json packages/oidc-caep-risc-nodejs/
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 RUN npm run build -w packages/oidc-caep-risc-nodejs
@@ -23,22 +31,26 @@ RUN npm run build -w packages/oidc-caep-risc-nodejs
 FROM build AS test
 RUN apk add --no-cache openssl
 COPY packages/oidc-caep-risc-nodejs/test packages/oidc-caep-risc-nodejs/test
+COPY packages/oidc-caep-risc-nodejs/tsconfig.check.json packages/oidc-caep-risc-nodejs/
 COPY scripts scripts
 COPY VERSION VERSION
 COPY demo/oidc.json demo/oidc.json
 # scripts/demo-errors.test.ts starts the demo server itself.
 COPY demo/server.ts demo/server.ts
+COPY demo/sections.ts demo/sections.ts
 COPY demo/public demo/public
 RUN npm test
 
-FROM node:26.13.0-alpine
+FROM node:26.13.1-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/oidc-caep-risc-nodejs/package.json packages/oidc-caep-risc-nodejs/
 COPY demo/package.json demo/
-RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
+RUN apk add --no-cache git \
+ && npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/oidc-caep-risc-nodejs/dist packages/oidc-caep-risc-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 # configure-iya-sts.ts imports the library source; Node runs that file as it is.
 COPY packages/oidc-caep-risc-nodejs/src packages/oidc-caep-risc-nodejs/src
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts listener CA trust

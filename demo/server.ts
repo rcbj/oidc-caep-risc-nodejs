@@ -8,10 +8,13 @@
 // show someone else.
 //
 //   GET  /                to the first account's page, or the sign-in page when nobody is signed in
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /login           the authorization request; ?add=1 adds another person (prompt=login);
 //                         ?account=<a> signs that person in again (prompt=login, login_hint, expected sub)
 //   GET  /callback        the redirect URI: exchanges the code, then 303 to that account's page
+//   GET  /u/<a>/attribute-protected, /u/<a>/orders/<id>   the PEP pages, decided for THAT account;
+//                         /attribute-protected and /orders/<id> decide for the browser's one account,
+//                         and with several list the scoped pages (300) rather than pick one
 //   GET  /u/<a>/events    Server-Sent Events for that account: each event about THAT account, as JSON
 //   GET  /u/<a>/api/signals  the same events as JSON (?after=<id>)
 //   POST /u/<a>/signals/verify  asks the provider for a verification event, for that account
@@ -33,9 +36,29 @@
 // not contact a transmitter. An event that revokes a session, or disables, purges or compromises an
 // account, ends the matching local sessions, and their open tabs are told at once.
 //
-// Two cookies. `oidc_txn` holds the outstanding transactions (state, nonce, code verifier), HMAC-signed,
-// scoped to /callback, SameSite=Lax: the provider brings the browser back with a top-level GET, which
-// sends a Lax cookie. `aset` is the account set, SameSite=Lax, set after the callback.
+// Two cookies. `oidc_txn` holds the outstanding transactions (state, nonce, code verifier) and the
+// account set they were started from, HMAC-signed, path /, SameSite=Lax: /login reads it to keep earlier
+// tabs' transactions outstanding, and the provider brings the browser back with a top-level GET, which
+// sends a Lax cookie. `aset` is the account set, SameSite=Lax.
+//
+// CONCURRENCY. Node serves requests concurrently, so two tabs of one browser can finish signing in at
+// once, each holding the same cookies. Each state is consumed once (consumeState). Per-user state lives
+// in `sessions` and `accountSets`, never in a process-wide "current user".
+//
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in `oidc_txn`. A callback merges into the browser's set only when the `aset` it
+// carries is live and is the one `oidc_txn` recorded; it never renames the set, so two tabs of one
+// browser finishing at once both land in it. It takes only its own transaction out of `oidc_txn`. A
+// callback that finds a live `aset` other than the one it started from is refused rather than merged
+// into it or replacing it. No set id ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// callback to place its person creates the set and claims the browser's other outstanding states; a
+// callback whose `oidc_txn` names a claimed state while that set is live is from the same browser, found
+// no set because the first response has not reached it yet, and creates no session: its cached tokens
+// are removed, nothing is tracked, and the tab is told to sign in again. The claim is by state, which
+// only that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
 // Access tokens and refresh tokens stay in this process, in the relying party's per-session cache
 // (keyed by the demo's session id); RelyingParty.accessToken(sid) returns a valid one, refreshing it
 // when it is about to expire. The pages never render them.
@@ -50,6 +73,7 @@ import {
   type OidcLogin, type SignalEvent, type Transaction,
 } from 'oidc-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -75,8 +99,11 @@ const SSF = !signalsOff && loaded?.ssf?.transmitter ? loaded.ssf : undefined;
 // The relying party is built on first use and again after a failure, so the demo starts (and is
 // healthy) before the provider is reachable or the setup script has written the client secret.
 let rpPromise: Promise<RelyingParty> | undefined;
+/** Set once the relying party has been built with a pep section. The top bar then links the two pages. */
+let pepOn = false;
 function relyingParty(): Promise<RelyingParty> {
   rpPromise ??= loadRelyingParty().then((rp) => {
+    pepOn = rp.pep != null;
     startReceiver(rp);
     return rp;
   }, (err: unknown) => {
@@ -124,6 +151,59 @@ interface Session {
 }
 const sessions = new Map<string, Session>();
 const accountSets = new Map<string, string[]>();
+/** The states of callbacks already taken, until their transaction cookie would have expired. */
+const consumedStates = new Map<string, number>();
+const TXN_MS = 600_000;
+
+/** Records a callback's state; false when it was already taken. Checked and recorded in one turn. */
+function consumeState(state: string): boolean {
+  const now = Date.now();
+  if (consumedStates.size > 10_000) {
+    for (const [key, until] of consumedStates) if (until <= now) consumedStates.delete(key);
+  }
+  const taken = consumedStates.get(state);
+  if (taken !== undefined && taken > now) return false;
+  consumedStates.set(state, now + TXN_MS);
+  return true;
+}
+
+/**
+ * States of a browser whose first account set a callback created, each with that set: the creating
+ * callback's own state and every other state its `oidc_txn` named. A callback with no live set whose
+ * `oidc_txn` names one of these while that set is still live is a second sign-in from the same browser
+ * that finished at the same moment, and is not placed. Nothing here is ever used to reach a set.
+ * Capped by count.
+ */
+const claimedStates = new Map<string, string>();
+
+function claim(states: readonly string[], setId: string): void {
+  for (const state of states) {
+    claimedStates.delete(state);
+    claimedStates.set(state, setId);
+  }
+  while (claimedStates.size > MAX_SESSIONS) claimedStates.delete(claimedStates.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(states: readonly string[]): boolean {
+  return states.some((state) => {
+    const setId = claimedStates.get(state);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
+  const setId = randomBytes(32).toString('base64url');
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
+    if (s) s.setId = setId;
+  }
+  return setId;
+}
 
 function endSession(sid: string): void {
   const s = sessions.get(sid);
@@ -153,10 +233,14 @@ function tell(sid: string, event: string, data: unknown, id?: number): void {
 const shortType = (uri: string) => uri.replace(/^.*\/event-type\//, '');
 const familyOf = (uri: string): LoggedEvent['family'] => (/\/caep\//.test(uri) ? 'CAEP' : /\/risc\//.test(uri) ? 'RISC' : 'SSF');
 // The heading and the account list show the directory uid. The subject stays the protocol
-// subject, which is what Shared Signals match. A code-flow ID token omits profile claims, so
-// the uid is UserInfo `preferred_username` (filled below). The access token's `username`
-// claim is that same uid when UserInfo does not return one.
-const who = (login: OidcLogin) => login.preferredUsername || login.email || login.subject;
+// subject, which is what Shared Signals match. UserInfo is merged onto the login; its `username`
+// claim is the uid, then `preferred_username`, then the access token's `username` claim.
+const usernameOf = (login: OidcLogin): string | undefined => {
+  const claim = login.claims?.username;
+  if (typeof claim === 'string' && claim) return claim;
+  return login.preferredUsername;
+};
+const who = (login: OidcLogin) => usernameOf(login) || login.email || login.subject;
 
 function accessUsername(token: string): string | undefined {
   const payload = token.split('.')[1];
@@ -214,6 +298,8 @@ let receiverState = signalsOff
   ? 'not configured (signals are off)'
   : SSF ? 'starting' : 'not configured (no ssf block in the configuration file)';
 // Accepted events, recorded from the handler installed before start() polls. type and jti only.
+// The newest LIVE_EVENTS_MAX only: the list is for /live-status, and a long-running demo must not grow.
+const LIVE_EVENTS_MAX = 100;
 const liveEvents: Array<{ type: string; jti: string }> = [];
 function startReceiver(rp: RelyingParty): void {
   if (rp.config.signals === false || !SSF || receiver) return;
@@ -236,6 +322,7 @@ function startReceiver(rp: RelyingParty): void {
   });
   r.on('*', (event: SignalEvent) => {
     liveEvents.push({ type: event.type, jti: event.jti });
+    if (liveEvents.length > LIVE_EVENTS_MAX) liveEvents.splice(0, liveEvents.length - LIVE_EVENTS_MAX);
     const entry: LoggedEvent = {
       id: ++sequence,
       at: new Date().toISOString(),
@@ -368,24 +455,29 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+/** The PEP pages for an account: scoped to it, so a tab asks for the person it shows. */
+const protectedBase = (session?: Session) => (session ? `/u/${session.account}` : '');
+
+function siteHeader(session?: Session): string {
+  const links = ['<a href="/">Demo home</a>'];
+  const at = protectedBase(session);
+  if (pepOn) links.push(`<a href="${at}/attribute-protected">Attribute-protected</a>`, `<a href="${at}/orders/42">Order 42</a>`);
+  const menu = session
+    ? `<details class="acct-menu"><summary>${esc(who(session.login))}</summary><a role="menuitem" href="/login?add=1">Sign in with another account</a><form method="post" action="/logout"><button type="submit" role="menuitem">Sign out</button></form></details>`
+    : '';
+  return `<header class="topbar"><a class="brand" href="/">oidc-caep-risc-nodejs demo</a><nav class="site-nav" aria-label="Demo">${links.join('')}</nav>${menu}</header>`;
+}
+
+function page(title: string, body: string, session?: Session): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">oidc-caep-risc-nodejs demo</a></header><main>
+<body>${siteHeader(session)}<main>
 ${body}
 </main><footer>A traditional web application signing in with OpenID Connect through <a href="https://www.npmjs.com/package/oidc-caep-risc-nodejs">oidc-caep-risc-nodejs</a>.</footer></body>
 </html>
 `;
-}
-
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
 }
 
 function member(value: unknown): string {
@@ -452,7 +544,8 @@ ${accounts.length > 1 ? '<form method="post" action="/logout" class="inline"><bu
 function claimRows(login: OidcLogin): string {
   const claims = login.claims;
   const rows: Array<[string, string]> = [];
-  if (login.preferredUsername) rows.push(['Username', login.preferredUsername]);
+  const shownUser = usernameOf(login);
+  if (shownUser) rows.push(['Username', shownUser]);
   rows.push(['Subject', login.subject], ['Issuer', login.issuer]);
   if (login.email) rows.push(['Email', login.email]);
   if (login.name) rows.push(['Name', login.name]);
@@ -463,6 +556,17 @@ function claimRows(login: OidcLogin): string {
   return rows.map(([name, value]) => `<tr><th>${esc(name)}</th><td>${esc(value)}</td></tr>`).join('');
 }
 
+/** The same object GET /live-status puts under pep, or nothing when no PEP is configured. */
+function pepForPage(rp: RelyingParty | undefined): unknown {
+  if (!rp?.pep) return undefined;
+  try {
+    return rp.pep.status();
+  } catch (err) {
+    console.warn(`pep status: ${logged(err)}`);
+    return { error: 'status could not be read' };
+  }
+}
+
 function home(session: Session | undefined, rp: RelyingParty | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
   accounts: Array<{ session: Session }> = [], gone?: string): string {
   if (session) {
@@ -471,15 +575,20 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
     const identity = `<table class="facts">${claimRows(l)}</table>
 <p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p>`;
     const count = session.signals.length;
+    const enforced = pepOn
+      ? `<p><a href="${base}/attribute-protected">Attribute-protected</a> <a href="${base}/orders/42">Order 42</a></p>`
+      : '';
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(rp)) : identity;
     return page('Signed in', `<h1>Signed in as ${esc(who(l))}</h1>
+${enforced}
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, session);
   }
   return page('Sign in', `<h1>Sign in with OpenID Connect</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
@@ -491,7 +600,7 @@ The scopes are the same ones <code>oidc-caep-client</code> asks for.</p>
 
 interface Pending {
   txns: Transaction[];
-  /** The account set when the sign-in began, in case the callback is the first request that carries it. */
+  /** The account set the sign-in started from (renewed by /login), or the one a callback of this browser created. */
   set?: string;
 }
 
@@ -508,11 +617,19 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const accounts = accountsOf(req);
+    let pepStatus: unknown;
+    try {
+      const party = await relyingParty();
+      if (party.pep) pepStatus = await Promise.resolve(party.pep.status());
+    } catch (err) {
+      console.warn(`relying party not ready: ${logged(err)}`);
+    }
     const body = {
       signedIn: accounts.length > 0,
       subject: accounts[0] ? who(accounts[0].session.login) : null,
       receiver: receiverState,
       events: liveEvents.map((event) => ({ type: event.type, jti: event.jti })),
+      ...(pepStatus !== undefined ? { pep: pepStatus } : {}),
     };
     return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json; charset=utf-8' });
   }
@@ -562,7 +679,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -578,11 +696,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       console.warn(`relying party not ready: ${logged(err)}`);
       problem = 'The relying party is not configured yet (the reason is in the demo\'s log). Run the setup script (npm run configure-iya-sts).';
     }
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, rp, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     } : {});
@@ -600,9 +719,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     });
     const before = unseal<Pending>(cookies(req).oidc_txn)?.txns ?? [];
     const setNow = cookies(req).aset;
+    // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+    const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
     const txns = [request, ...before].slice(0, 3).map(({ url: _url, ...txn }) => txn);
-    const pending = cookie('oidc_txn', sealed({ txns, ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: '/callback', maxAge: 600 });
-    res.writeHead(302, { location: request.url, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+    const setCookies = [cookie('oidc_txn', sealed({ txns, ...(set ? { set } : {}) }), { maxAge: 600 })];
+    if (set) {
+      const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+      setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+    }
+    res.writeHead(302, { location: request.url, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     res.end();
     return;
   }
@@ -610,51 +735,87 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/callback' && method === 'GET') {
     const rp = await relyingParty();
     const pending = unseal<Pending>(cookies(req).oidc_txn);
-    const clearPending = cookie('oidc_txn', '', { path: '/callback', maxAge: 0 });
     const state = url.searchParams.get('state') ?? '';
     const txn = pending?.txns.find((t) => sameState(t.state, state));
+    // Only this sign-in's transaction leaves the cookie: another tab's is still outstanding.
+    const left = (pending?.txns ?? []).filter((t) => t !== txn);
+    const pendingWith = (set: string | undefined) => left.length
+      ? cookie('oidc_txn', sealed({ txns: left, ...(set ? { set } : {}) }), { maxAge: 600 })
+      : cookie('oidc_txn', '', { maxAge: 0 });
+    // The session id whose tokens the relying party has cached, until a session holds them.
+    let cached: string | undefined;
     try {
       if (!txn) throw new OidcError('validation', 'this callback is not a sign-in this browser started');
+      if (!consumeState(txn.state)) throw new OidcError('validation', 'this sign-in was already completed');
       if (sessions.size >= MAX_SESSIONS) {
         for (const [k, s] of sessions) if (s.expires <= Date.now()) endSession(k);
       }
       if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
       // The session id is chosen first: the relying party caches the sign-in's tokens under it.
       const sid = randomBytes(32).toString('base64url');
+      cached = sid;
       const login = await withUsername(rp, await rp.complete(url.searchParams, txn, { session: sid }), sid);
       const until = Date.now() + SESSION_MS;
-      const oldSetId = pending?.set ?? cookies(req).aset;
-      const accounts = accountsOfSet(oldSetId);
+      // From here to the receiver calls there is no await, so no other callback changes the sets
+      // between this look at them and the write.
+      const states = (pending?.txns ?? []).map((t) => t.state);
+      const setNow = cookies(req).aset;
+      // The browser's set, only when its cookie is the set this sign-in started from (or a callback of
+      // this browser created since): a set id planted in between is not merged into.
+      const live = pending?.set && setNow === pending.set && accountSets.has(pending.set) ? pending.set : undefined;
+      if (!live && siblingPlaced(states)) {
+        // Another sign-in from this browser created its first set a moment ago and this callback did
+        // not see it yet. The browser keeps that one; this person is not signed in here.
+        claimedStates.delete(txn.state);
+        cached = undefined;
+        void rp.removeSession(sid).catch((err: unknown) => {
+          console.warn(`removing the cached tokens of a sign-in not kept failed: ${logged(err)}`);
+        });
+        console.log(`sign-in of ${who(login)} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        res.end();
+        return;
+      }
+      if (!live && setNow && accountSets.has(setNow)) {
+        // The browser holds a set this sign-in did not start from: planted, or changed by a sign-in
+        // started at the same moment. It is neither joined nor replaced.
+        throw new OidcError('validation', 'this browser\'s accounts changed while the sign-in was under way');
+      }
+      const setId = live ?? randomBytes(32).toString('base64url');
+      // The browser's first set: its other outstanding states are claimed, so a callback of theirs
+      // that finishes before this response reaches the browser is not placed in a second set.
+      if (!live) claim(states, setId);
+      const accounts = accountsOfSet(live);
       const existing = accounts.find((a) => samePerson(a.session.login, login));
       const account = existing?.session.account ?? randomBytes(9).toString('base64url');
+      const order = (live ? accountSets.get(live) ?? [] : []).map((x) => (x === existing?.sid ? sid : x));
+      if (!order.includes(sid)) order.push(sid);
+      if (existing) endSession(existing.sid);
+      accountSets.set(setId, order);
+      sessions.set(sid, { login, expires: until, signals: [], setId, account });
+      cached = undefined;
       if (existing) {
-        endSession(existing.sid);
         await receiver?.untrack(existing.sid);
         tell(existing.sid, 'replaced', {});
       }
-      const setId = randomBytes(32).toString('base64url');
-      const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
-      if (!existing) order.push(sid);
-      if (oldSetId) accountSets.delete(oldSetId);
-      accountSets.set(setId, order);
-      for (const x of order) {
-        const s = x === sid ? undefined : sessions.get(x);
-        if (s) s.setId = setId;
-      }
-      sessions.set(sid, { login, expires: until, signals: [], setId, account });
       await receiver?.track(trackedFromLogin(sid, login, new Date(until)));
       console.log(`signed in ${who(login)} (${login.subject}); ${order.length} account(s) in this browser`);
       const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
       res.writeHead(303, {
         location: `/u/${account}/`,
-        'set-cookie': [clearPending, cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })],
+        'set-cookie': [pendingWith(setId), cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })],
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
       });
       res.end();
     } catch (err) {
+      if (cached) {
+        void rp.removeSession(cached).catch((e: unknown) => {
+          console.warn(`removing the cached tokens of a refused sign-in failed: ${logged(e)}`);
+        });
+      }
       console.warn(`sign-in refused${err instanceof OidcError ? ` (${err.code})` : ''}: ${logged(err)}`);
-      send(res, 400, page('Sign-in failed', `<h1>Sign-in failed</h1><p class="problem">${esc(signInRefusal(err))} The reason is in this application's log.</p><p><a href="/">Start again</a></p>`), { 'set-cookie': clearPending });
+      send(res, 400, page('Sign-in failed', `<h1>Sign-in failed</h1><p class="problem">${esc(signInRefusal(err))} The reason is in this application's log.</p><p><a href="/">Start again</a></p>`), { 'set-cookie': pendingWith(pending?.set) });
     }
     return;
   }
@@ -688,6 +849,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  const scopedOrder = hereAccount && sub ? /^\/orders\/([^/]+)$/.exec(sub) : null;
+  if (hereAccount && (sub === '/attribute-protected' || scopedOrder)) {
+    return enforced(req, res, hereAccount.session, scopedOrder ? 'order' : 'attribute', scopedOrder?.[1] ? decodeURIComponent(scopedOrder[1]) : 'attr1');
+  }
+
   if (hereAccount && sub === '/logout' && method === 'POST') {
     endSession(hereAccount.sid);
     await receiver?.untrack(hereAccount.sid);
@@ -708,7 +874,54 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  const order = /^\/orders\/([^/]+)$/.exec(url.pathname);
+  if (url.pathname === '/attribute-protected' || order) {
+    // Unscoped: the browser's one account. With several, which one is meant is the tab's to say, so
+    // the page lists each account's own URL rather than deciding for one of them.
+    const accounts = accountsOf(req);
+    if (accounts.length > 1) {
+      const items = accounts.map(({ session: a }) => `<li><a href="/u/${esc(a.account)}${esc(url.pathname)}">${esc(who(a.login))}</a></li>`).join('');
+      return send(res, 300, page('Choose an account', `<h1>Choose an account</h1><p>Several people are signed in here. Open this page as one of them:</p><ul>${items}</ul>`, accounts[0]!.session));
+    }
+    return enforced(req, res, accounts[0]?.session, order ? 'order' : 'attribute', order?.[1] ? decodeURIComponent(order[1]) : 'attr1');
+  }
+
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
+}
+
+/** GET (and HEAD) is read; any other method on an order is write. Signed out is 401, before the PEP. */
+async function enforced(req: IncomingMessage, res: ServerResponse, session: Session | undefined,
+  kind: 'attribute' | 'order', id: string): Promise<void> {
+  if (!session) {
+    send(res, 401, page('Sign in first', '<h1>Sign in first</h1><p><a href="/login">Sign in</a></p>'));
+    return;
+  }
+  let party: RelyingParty | undefined;
+  try {
+    party = await relyingParty();
+  } catch (err) {
+    console.warn(`relying party not ready: ${logged(err)}`);
+  }
+  if (!party?.pep) {
+    send(res, 403, page('Not allowed', '<h1>Not allowed</h1><p>No decision could be asked for.</p>', session));
+    return;
+  }
+  const method = req.method ?? 'GET';
+  const action = kind === 'order' && method !== 'GET' && method !== 'HEAD' ? 'write' : 'read';
+  const access = kind === 'order'
+    ? { action, resourceType: 'order', resourceId: id }
+    : { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' };
+  const decision = await party.decide(session.login, access);
+  const status = decision.httpStatus();
+  if (decision.isPermit()) {
+    if (kind === 'order') {
+      send(res, status, page(`Order ${id}`, `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>`, session));
+    } else {
+      send(res, status, page('Allowed', '<h1>Allowed</h1><p>The PEP permitted it: your attr1 is abc123.</p>', session));
+    }
+    return;
+  }
+  send(res, status, page('Not allowed', '<h1>Not allowed</h1>', session));
 }
 
 const server = http.createServer((req, res) => {
@@ -732,6 +945,9 @@ server.listen(PORT, () => console.log(`oidc-caep-risc-nodejs demo on port ${PORT
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     receiver?.stop();
-    server.close(() => process.exit(0));
+    const finish = () => { server.close(() => process.exit(0)); };
+    if (!rpPromise) { finish(); return; }
+    // The receiver stops first, then the PEP, the same order the Java demo uses.
+    void rpPromise.then((party) => party.pep?.stop()).finally(finish);
   });
 }

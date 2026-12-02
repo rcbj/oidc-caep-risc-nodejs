@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { GRANTS, MULTIPLE_ACCOUNTS, SSF_ROLES, filesOf, parseArgs, planFor, realmOf, userAttributes } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
 
@@ -18,7 +18,7 @@ describe('configure-iya-sts', () => {
   const config = join(dir, 'oidc.json');
   writeFileSync(config, JSON.stringify({
     metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-    client_id: 'oidc-caep-risc-demo',
+    client_id: 'oidc-caep-risc-nodejs-demo',
     clientSecret: 'file:generated/client-secret',
     redirectUri: 'http://localhost:3000/callback',
     postLogoutRedirectUri: 'http://localhost:3000/',
@@ -30,7 +30,7 @@ describe('configure-iya-sts', () => {
 
   it('reads the file, and prefers its redirect URIs over --public-url', () => {
     const files = filesOf(config, 'http://other.example:9');
-    assert.equal(files.clientId, 'oidc-caep-risc-demo');
+    assert.equal(files.clientId, 'oidc-caep-risc-nodejs-demo');
     assert.equal(files.redirectUri, 'http://localhost:3000/callback');
     assert.equal(files.postLogoutRedirectUri, 'http://localhost:3000/');
     assert.equal(files.secretFile, join(dir, 'generated/client-secret'));
@@ -47,7 +47,7 @@ describe('configure-iya-sts', () => {
     assert.ok(create);
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     const body = create.body as { identifier: string; name: string; protocols: string[]; fields: Record<string, unknown> };
-    assert.equal(body.identifier, 'oidc-caep-risc-demo');
+    assert.equal(body.identifier, 'oidc-caep-risc-nodejs-demo');
     assert.equal(body.name, 'oidc-caep-risc-nodejs demo');
     assert.deepEqual(body.protocols, ['oauth2', 'oidc']);
     assert.equal('oauthClientSecret' in body.fields, false);
@@ -77,7 +77,7 @@ describe('configure-iya-sts', () => {
     const off = join(dir, 'off.json');
     writeFileSync(off, JSON.stringify({
       metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-      client_id: 'oidc-caep-risc-demo',
+      client_id: 'oidc-caep-risc-nodejs-demo',
       clientSecret: 'file:generated/client-secret',
       redirectUri: 'http://localhost:3000/callback',
       scopes: 'openid profile email offline_access ssf.read ssf.manage',
@@ -95,7 +95,7 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(allowed, ['openid', 'profile', 'email', 'offline_access']);
     writeFileSync(off, JSON.stringify({
       metadataUrl: 'https://localhost:8081/.well-known/openid-configuration',
-      client_id: 'oidc-caep-risc-demo',
+      client_id: 'oidc-caep-risc-nodejs-demo',
       clientSecret: 'file:generated/client-secret',
       redirectUri: 'http://localhost:3000/callback',
       scopes: 'openid ssf.read ssf.manage',
@@ -189,6 +189,45 @@ describe('configure-iya-sts', () => {
       assert.equal(chain.anchor.fingerprint256, leaf.fingerprint256);
     } finally {
       await close(handshakeOnly);
+    }
+  });
+
+  it('treats a bare --pep as local and prints the pep plan without a key', () => {
+    assert.equal(parseArgs(['--pep'], {}).pep, 'local');
+    assert.equal(parseArgs(['--pep', 'central'], {}).pep, 'central');
+    assert.equal(parseArgs(['--pep', 'local', '--pep-name', 'pep-other'], {}).pepName, 'pep-other');
+    assert.throws(() => parseArgs(['--pep', 'edge'], {}), /--pep must be central or local/);
+    const files = filesOf(config, 'http://localhost:3000');
+    const lines = pepPlan(files, 'https://localhost:8081', 'pep-oidc-demo', 'local');
+    assert.match(lines.join('\n'), /subject\.acr -> urn:example:acr/);
+    assert.match(lines.join('\n'), new RegExp(PEP_EVENT));
+    assert.match(lines.join('\n'), new RegExp(PEP_KEY_IN_SECTION.replaceAll('.', '\\.')));
+    assert.equal(lines.some((line) => /BEGIN|secret|password/i.test(line)), false);
+    assert.equal(planFor(files, 'https://localhost:8081', 'oidc-demo-user').some((call) => JSON.stringify(call.body).includes('attr1')), false);
+    const alfa = ordersPolicy();
+    assert.match(alfa, /id = "urn:example:pepdemo-orders"/);
+    assert.match(alfa, new RegExp(ACR_ATTRIBUTE));
+    assert.match(alfa, /attr1 == "abc123"/);
+    assert.match(ordersPolicy('pepdemolocked', 'deny'), /deny\n/);
+    const target = join(dir, 'with-pep.json');
+    writeFileSync(target, JSON.stringify({ clientId: 'app', keep: true }));
+    writePepSection(target, 'pep-oidc-demo', 'local');
+    const written = JSON.parse(readFileSync(target, 'utf8')) as { keep: boolean; pep: { name: string; mode: string; assertionKey: string } };
+    assert.equal(written.keep, true);
+    assert.deepEqual(written.pep, { name: 'pep-oidc-demo', mode: 'local', assertionKey: PEP_KEY_IN_SECTION });
+  });
+
+  it('makes the PEP key 0600 under umask 077, and restores the umask', { skip: process.platform === 'win32' }, () => {
+    const keyDir = mkdtempSync(join(tmpdir(), 'oidc-pep-umask-'));
+    const before = process.umask(0o022);
+    try {
+      const keyFile = join(keyDir, 'generated', 'pep-key.pem');
+      makePepKey(keyFile);
+      assert.equal(statSync(keyFile).mode & 0o777, 0o600, 'created 0600, not chmod-ed after');
+      assert.match(readFileSync(keyFile, 'utf8'), /-----BEGIN PRIVATE KEY-----/);
+      assert.equal(process.umask(), 0o022, 'the umask is restored');
+    } finally {
+      process.umask(before);
     }
   });
 });

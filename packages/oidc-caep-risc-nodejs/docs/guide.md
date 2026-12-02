@@ -105,11 +105,15 @@ The cache is this process's memory unless you pass a store. An application that 
 const rp = await RelyingParty.fromFile('oidc.json', { tokenStore: myRedisTokenStore });
 ```
 
+Concurrent `accessToken` calls for one session share one refresh, and a session removed while its refresh is out stays removed. That coordination is within one process: with a store shared by several processes, see the package README's *The session cache* and *Thread safety and several users*.
+
 `refresh` is still there for an application that keeps the tokens itself; pass the previous login so a new ID token is checked against the same subject.
 
 ## 4. Several people in one browser
 
 The demo keeps an account set in one cookie and gives each person their own URL, `/u/<account>/`. Two tabs can show two people. Signing the same person in again replaces that account and keeps its URL. An event that ends one account does not change what another tab shows.
+
+Two tabs can also finish signing in at the same moment. Each sign-in gives the account set a new cookie value when it starts and records it in the transaction cookie, so a value from before it reaches nothing. A callback adds its person to that set only when the browser still holds it, and takes only its own transaction out of the transaction cookie, so two tabs finishing at once in a browser that already has an account both join it. A callback that comes back to a different account set from the one it started from is refused. In a browser with nobody signed in yet, two sign-ins finishing at the same moment keep one person: the other tab is asked to sign in again, and no session or cached token is kept for that person. A page that acts for a person (the PEP pages) is scoped under `/u/<account>/` too, so it acts for the person the tab shows.
 
 On iya-sts, `authn.multipleAccounts` has to be on, or the provider ends the first person's session when the second signs in. The setup script turns it on.
 

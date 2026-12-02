@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { calculateJwkThumbprint, decodeProtectedHeader, importJWK, importSPKI, jwtVerify, type JWK } from 'jose';
 import type { RelyingParty, RelyingPartyConfig } from '../src/index.ts';
 
-export const CLIENT = 'oidc-caep-risc-demo';
+export const CLIENT = 'oidc-caep-risc-nodejs-demo';
 export const SECRET = 'test-secret';
 export const SCOPES = 'openid profile email offline_access ssf.read ssf.manage';
 
@@ -78,6 +78,8 @@ const PERSISTENT = {
   /** The access token lifetime, in seconds. */
   expiresIn: 300,
   refreshFails: false,
+  /** How long the token endpoint waits before answering, in milliseconds: a slow provider. */
+  tokenDelayMs: 0,
 };
 
 export type Stub = typeof PERSISTENT & {
@@ -94,6 +96,8 @@ export type Stub = typeof PERSISTENT & {
   grants: string[];
   /** How many use_dpop_nonce challenges the stub answered. */
   challenges: number;
+  /** How many times the JWKS was fetched. */
+  jwksFetches: number;
   reset(): void;
   close(): Promise<void>;
 };
@@ -106,7 +110,7 @@ export async function startProvider(): Promise<Stub> {
   const usedJtis = new Set<string>();
   const stub = {
     url: '', corrupt: false, aud: CLIENT, badAtHash: false, exp: undefined as number | undefined,
-    proofs: [] as SeenProof[], grants: [] as string[], challenges: 0, lastAuthorize: undefined as URLSearchParams | undefined,
+    proofs: [] as SeenProof[], grants: [] as string[], challenges: 0, jwksFetches: 0, lastAuthorize: undefined as URLSearchParams | undefined,
     ...structuredClone(PERSISTENT),
   } as Stub;
   stub.reset = () => {
@@ -114,6 +118,7 @@ export async function startProvider(): Promise<Stub> {
     stub.proofs = [];
     stub.grants = [];
     stub.challenges = 0;
+    stub.jwksFetches = 0;
   };
   let clientPublic: CryptoKey | undefined;
 
@@ -248,7 +253,10 @@ export async function startProvider(): Promise<Stub> {
           return json(400, { error: 'use_dpop_nonce', error_description: 'a nonce is required' }, { 'dpop-nonce': stub.dpopNonce! });
         };
         if (url.pathname === '/.well-known/openid-configuration') return json(200, metadata());
-        if (url.pathname === '/jwks') return json(200, { keys: [jwk] });
+        if (url.pathname === '/jwks') {
+          stub.jwksFetches += 1;
+          return json(200, { keys: [jwk] });
+        }
         if (url.pathname === '/userinfo') {
           const authorization = String(req.headers.authorization ?? '');
           const [scheme, token = ''] = authorization.split(' ');
@@ -285,8 +293,10 @@ export async function startProvider(): Promise<Stub> {
           const state = params.get('state') ?? '';
           const challenge = params.get('code_challenge') ?? '';
           if (params.get('code_challenge_method') !== 'S256' || !challenge) return json(400, { error: 'invalid_request' });
+          // login_hint picks the person, so a test can sign several people in; user-1 otherwise.
+          const sub = params.get('login_hint') || 'user-1';
           const row: Issued = {
-            sub: 'user-1', email: 'user-1@example.com', sid: 'sid-1', nonce: params.get('nonce') ?? '',
+            sub, email: `${sub}@example.com`, sid: sub === 'user-1' ? 'sid-1' : `sid-${sub}`, nonce: params.get('nonce') ?? '',
             ...(stub.acr ? { acr: stub.acr } : {}),
           };
           const code = randomBytes(16).toString('hex');
@@ -307,6 +317,7 @@ export async function startProvider(): Promise<Stub> {
           if (jkt?.startsWith('!')) return json(400, { error: 'invalid_dpop_proof', error_description: jkt });
           const params = new URLSearchParams(text);
           stub.grants.push(params.get('grant_type') ?? '');
+          if (stub.tokenDelayMs) await new Promise((resolve) => setTimeout(resolve, stub.tokenDelayMs));
           if (params.get('grant_type') === 'client_credentials') {
             const token = `cc-${randomBytes(8).toString('hex')}`;
             access.set(token, { claims: { sub: CLIENT }, ...(jkt ? { jkt } : {}) });

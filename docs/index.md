@@ -15,7 +15,7 @@ A **confidential OpenID Connect client** for **server-side** Node.js application
 - **A per-session token cache**: `accessToken(session)` returns a valid access token, refreshing it when it has 30 seconds or less left. The store can be replaced by a shared one.
 - **CAEP and RISC** on one Shared Signals poll stream, authenticated with the application's own client-credentials token (`ssf.manage`). The default is on. `signals: false` turns CAEP and RISC off, drops those two scopes, and does not contact a transmitter.
 
-It is TypeScript and works from JavaScript, needs no web framework, and depends on [`jose`](https://github.com/panva/jose) only. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/).
+It is TypeScript and works from JavaScript, needs no web framework, and depends on [`jose`](https://github.com/panva/jose). A `pep` section also needs [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit (`npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`), which is not on npm yet; without a `pep` section the process does not load it, and a `pep` section without it is refused. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/).
 
 MIT licensed. © 2026 Iya CyberSecurity Solutions, LLC.
 
@@ -32,6 +32,7 @@ npm install oidc-caep-risc-nodejs
 - **[Configuration and API reference](reference.md):** every setting, what is checked, and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the confidential client.
+- **[Using the iya-sts Remote PEP](remote-pep.md):** asking iya-sts whether a signed-in person may do something.
 - **[Running the demo](demo.md):** a complete application in one container.
 - **[Development and releases](development.md):** tests, CI, branches and versions.
 

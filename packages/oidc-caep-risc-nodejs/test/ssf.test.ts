@@ -6,7 +6,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { EVENT, OidcError, SignalsReceiver, subjectOf, type SignalEvent } from '../src/index.ts';
+import { EVENT, OidcError, POLICIES_CHANGED_EVENT, SignalsReceiver, subjectOf, type SignalEvent } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -174,6 +174,175 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
     assert.equal(stub.errs[bad] && (stub.errs[bad] as { err: string }).err, 'invalid_key');
     await receiver.verify('abc');
     receiver.stop();
+  });
+});
+
+describe('subjects on the stream', () => {
+  it('adds each person once, removes the last session, names the application, and reports one failure', async () => {
+    const subjects: Array<Record<string, string>> = [];
+    const removed: Array<Record<string, string>> = [];
+    const notes: string[] = [];
+    const streamStates: string[] = [];
+    let failAdds = 0;
+    let failPoll = false;
+    let base = '';
+    const server = http.createServer((req, res) => {
+      let text = '';
+      req.on('data', (chunk) => { text += chunk; });
+      req.on('end', () => {
+        const out = (status: number, body?: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' });
+          res.end(body === undefined ? '' : JSON.stringify(body));
+        };
+        const url = new URL(req.url ?? '/', base);
+        if (url.pathname === '/.well-known/ssf-configuration') {
+          return out(200, {
+            issuer: base, jwks_uri: `${base}/jwks`, configuration_endpoint: `${base}/ssf/stream`,
+            add_subject_endpoint: `${base}/ssf/add`, remove_subject_endpoint: `${base}/ssf/remove`,
+            delivery_methods_supported: ['urn:ietf:rfc:8936'],
+          });
+        }
+        if (url.pathname === '/jwks') return out(200, { keys: [jwk] });
+        if (url.pathname === '/ssf/stream' && req.method === 'GET') return out(200, []);
+        if (url.pathname === '/ssf/stream' && req.method === 'POST') {
+          const body = JSON.parse(text) as { events_requested: string[] };
+          assert.ok(body.events_requested.includes(POLICIES_CHANGED_EVENT));
+          return out(201, {
+            stream_id: 'sub-1', iss: base, aud: 'my-app',
+            delivery: { method: 'urn:ietf:rfc:8936', endpoint_url: `${base}/ssf/poll` },
+            events_requested: body.events_requested, events_delivered: body.events_requested,
+          });
+        }
+        if (url.pathname === '/ssf/add') {
+          const body = JSON.parse(text) as { subject: Record<string, string> };
+          subjects.push(body.subject);
+          if (failAdds > 0) {
+            failAdds -= 1;
+            return out(500, { error: 'no' });
+          }
+          return out(200, { ok: true });
+        }
+        if (url.pathname === '/ssf/remove') {
+          removed.push((JSON.parse(text) as { subject: Record<string, string> }).subject);
+          return out(204);
+        }
+        if (url.pathname === '/ssf/poll') return out(failPoll ? 503 : 200, failPoll ? { error: 'down' } : { sets: {} });
+        return out(404, { error: 'not_found' });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const receiver = new SignalsReceiver({
+      transmitter: base,
+      pollIntervalMs: 60_000,
+      onEndSessions: () => {},
+      onError: (line) => { notes.push(line); },
+      log: { info() {}, warn() {}, error() {} },
+      relyingParty: {
+        removeSession() {},
+        pep: {
+          config: () => ({ mode: 'local', application: 'my-app', permitCacheMs: 0 }),
+          onPolicyEvent() {},
+          setEventStream(state: string) { streamStates.push(state); },
+        },
+      },
+    });
+    try {
+      await receiver.start();
+      assert.ok(streamStates.includes('requested'));
+      assert.deepEqual(subjects.filter((item) => item.format === 'opaque'), [{ format: 'opaque', id: 'my-app' }]);
+      await receiver.track(session('L1', 'alice', 'S1'));
+      await receiver.track(session('L2', 'alice', 'S2'));
+      const people = subjects.filter((item) => item.format === 'iss_sub');
+      assert.equal(people.length, 1);
+      assert.equal(people[0]?.sub, 'urn:uuid:alice');
+      assert.equal(people[0]?.iss, base);
+      await receiver.untrack('L1');
+      assert.equal(removed.length, 0);
+      await receiver.untrack('L2');
+      assert.equal(removed.length, 1);
+      assert.equal(removed.some((item) => item.format === 'opaque'), false);
+      failAdds = 1;
+      await receiver.track(session('L3', 'carol', 'S3'));
+      assert.equal(notes.length, 1);
+      assert.match(notes[0] ?? '', /Add Subject/);
+      failPoll = true;
+      await assert.rejects(() => receiver.pollOnce(), /503/);
+      assert.equal(streamStates.filter((state) => state === 'down').length, 1);
+      receiver.stop();
+      assert.equal(streamStates.at(-1), 'down');
+    } finally {
+      receiver.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('patches a reused stream and still starts when the transmitter refuses', async () => {
+    const notes: string[] = [];
+    let patched = false;
+    let base = '';
+    const server = http.createServer((req, res) => {
+      let text = '';
+      req.on('data', (chunk) => { text += chunk; });
+      req.on('end', () => {
+        const out = (status: number, body?: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' });
+          res.end(body === undefined ? '' : JSON.stringify(body));
+        };
+        const url = new URL(req.url ?? '/', base);
+        if (url.pathname === '/.well-known/ssf-configuration') {
+          return out(200, {
+            issuer: base, jwks_uri: `${base}/jwks`, configuration_endpoint: `${base}/ssf/stream`,
+            delivery_methods_supported: ['urn:ietf:rfc:8936'],
+          });
+        }
+        if (url.pathname === '/jwks') return out(200, { keys: [jwk] });
+        if (url.pathname === '/ssf/stream' && req.method === 'GET') {
+          return out(200, [{
+            stream_id: 'old', aud: 'my-app',
+            delivery: { method: 'urn:ietf:rfc:8936', endpoint_url: `${base}/ssf/poll` },
+            events_requested: ['https://schemas.openid.net/secevent/caep/event-type/session-revoked'],
+            events_delivered: ['https://schemas.openid.net/secevent/caep/event-type/session-revoked'],
+          }]);
+        }
+        if (url.pathname === '/ssf/stream' && req.method === 'PATCH') {
+          patched = true;
+          const body = JSON.parse(text) as { events_requested: string[] };
+          assert.ok(body.events_requested.includes(POLICIES_CHANGED_EVENT));
+          return out(400, { error: 'no' });
+        }
+        if (url.pathname === '/ssf/poll') return out(200, { sets: {} });
+        return out(404, {});
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const states: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: base,
+      pollIntervalMs: 60_000,
+      onEndSessions: () => {},
+      onError: (line) => { notes.push(line); },
+      log: { info() {}, warn() {}, error() {} },
+      relyingParty: {
+        removeSession() {},
+        pep: {
+          config: () => ({ mode: 'central', permitCacheMs: 1000, application: 'my-app' }),
+          onPolicyEvent() {},
+          setEventStream(state: string) { states.push(state); },
+        },
+      },
+    });
+    try {
+      await receiver.start();
+      assert.equal(patched, true);
+      assert.equal(notes.length, 1);
+      assert.equal(receiver.stream?.stream_id, 'old');
+      assert.ok(states.includes('excluded'));
+    } finally {
+      receiver.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

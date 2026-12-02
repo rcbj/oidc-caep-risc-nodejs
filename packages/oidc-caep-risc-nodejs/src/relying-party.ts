@@ -13,6 +13,7 @@ import { OidcError, type OidcErrorCode } from './errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
+import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
 import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
 
 /** An access token is renewed when it has this little time left. */
@@ -150,19 +151,31 @@ export class RelyingParty {
   readonly metadata: ProviderMetadata;
   readonly #key: SigningKey | undefined;
   readonly #dpop: DpopSigner | undefined;
+  readonly #pep: EmbeddedPep | null;
   readonly #store: TokenStore;
-  readonly #renewing = new Map<string, Promise<AccessToken>>();
+  /**
+   * The refresh in flight for each session, so concurrent callers share one. removeSession() marks
+   * it cancelled, and a cancelled refresh never writes its tokens back.
+   */
+  readonly #renewing = new Map<string, { promise: Promise<AccessToken>; cancelled: boolean }>();
   #jwks: JWTVerifyGetKey | undefined;
+  /** Counts JWKS fetches, so a validation that failed knows whether another caller already refetched. */
+  #jwksVersion = 0;
+  /** The JWKS fetch in flight: every caller that needs the keys meanwhile waits for this one. */
+  #jwksFetch: Promise<JWTVerifyGetKey> | undefined;
   #algorithms: string[];
   readonly #usedCodes = new Map<string, number>();
   #clientCredentials: { scope: string; token: ClientCredentials; until: number } | undefined;
+  /** The client-credentials request in flight, per scope. */
+  readonly #clientCredentialsFetch = new Map<string, Promise<ClientCredentials>>();
 
   private constructor(config: ResolvedConfig, metadata: ProviderMetadata, key: SigningKey | undefined,
-    dpop: DpopSigner | undefined, store: TokenStore) {
+    dpop: DpopSigner | undefined, pep: EmbeddedPep | null, store: TokenStore) {
     this.config = config;
     this.metadata = metadata;
     this.#key = key;
     this.#dpop = dpop;
+    this.#pep = pep;
     this.#store = store;
     this.#algorithms = idTokenAlgorithms(metadata.id_token_signing_alg_values_supported, config.idTokenSignedResponseAlg, config.idTokenSigningAlgs);
   }
@@ -228,7 +241,42 @@ export class RelyingParty {
     }
     const dpop = config.dpop !== 'never' && dpopOffered ? await DpopSigner.create(config.dpopKeyPem) : undefined;
     const key = config.privateKeyPem ? await loadPrivateKey(config.privateKeyPem, config.privateKeyAlg) : undefined;
-    return new RelyingParty(config, metadata, key, dpop, options.tokenStore ?? new MemoryTokenStore());
+    // pep.ts, and through it iya-pep, load only when a pep section is present.
+    const pep = config.pep != null ? await (await import('./pep.ts')).buildEmbeddedPep(config, metadata, dpop) : null;
+    return new RelyingParty(config, metadata, key, dpop, pep, options.tokenStore ?? new MemoryTokenStore());
+  }
+
+  /** The embedded PEP, or null when the configuration has no pep section. */
+  get pep(): EmbeddedPep | null {
+    return this.#pep;
+  }
+
+  /**
+   * Decides one access for a sign-in. With no pep section the answer is `Unavailable`
+   * (`httpStatus()` 403): nothing here permits by default. This never throws; a failure is a
+   * non-permit whose `httpStatus()` is 403. The decision is iya-pep's `Decision`.
+   */
+  async decide(login: OidcLogin, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<Decision> {
+    if (!this.#pep) {
+      // Loaded here, as in create(), so a process with no pep section loads no PEP code until asked.
+      const { madeDecision } = await import('./pep.ts');
+      return madeDecision('Unavailable', 'no pep section is configured');
+    }
+    return this.#pep.decide(login, access, userinfo);
+  }
+
+  /**
+   * {@link RelyingParty.decide} for the sign-in cached under `session`. A session that ended
+   * (signed out, its refresh failed, or removed by a CAEP `session-revoked`) has no subject, and is
+   * denied without asking the PEP. As oidc-caep-risc-rust's `decide_session`.
+   */
+  async decideSession(session: string, access: AccessRequest, userinfo: Record<string, unknown> = {}): Promise<Decision> {
+    const login = await this.sessionTokens(session);
+    if (!login) {
+      const { madeDecision } = await import('./pep.ts');
+      return madeDecision('Deny', 'no signed-in session');
+    }
+    return this.decide(login, access, userinfo);
   }
 
   /** Whether this client sends DPoP proofs, and so receives DPoP-bound tokens. */
@@ -364,10 +412,13 @@ export class RelyingParty {
     if (!cached) throw new OidcError('validation', 'there are no tokens for this session; sign in again');
     if (cached.expiresAt === undefined || cached.expiresAt - Date.now() > RENEW_BEFORE_MS) return accessTokenOf(cached);
     const running = this.#renewing.get(session);
-    if (running) return running;
-    const renewal = this.#renew(session, cached).finally(() => this.#renewing.delete(session));
-    this.#renewing.set(session, renewal);
-    return renewal;
+    if (running) return running.promise;
+    const flight = { cancelled: false } as { promise: Promise<AccessToken>; cancelled: boolean };
+    flight.promise = this.#renew(session, cached, flight).finally(() => {
+      if (this.#renewing.get(session) === flight) this.#renewing.delete(session);
+    });
+    this.#renewing.set(session, flight);
+    return flight.promise;
   }
 
   /** The tokens cached for a session, or `undefined`. They are this process's; never put them in a page. */
@@ -378,25 +429,44 @@ export class RelyingParty {
 
   /** Forgets a session's tokens: at sign-out, or when a CAEP event ends the session. */
   async removeSession(session: string): Promise<void> {
+    // A refresh in flight for this session must not write its tokens back when it lands.
+    const flight = this.#renewing.get(session);
+    if (flight) {
+      flight.cancelled = true;
+      this.#renewing.delete(session);
+    }
     await this.#store.delete(session);
   }
 
-  async #renew(session: string, cached: CachedSession): Promise<AccessToken> {
+  async #renew(session: string, cached: CachedSession, flight: { cancelled: boolean }): Promise<AccessToken> {
     if (!cached.refreshToken) {
-      await this.#store.delete(session);
+      await this.#deleteIfUnchanged(session, cached);
       throw new OidcError('protocol', 'the access token has expired and there is no refresh token; sign in again');
     }
     let login: OidcLogin;
     try {
       login = await this.refresh(cached.refreshToken, { previous: loginOf(cached) });
     } catch (err) {
-      await this.#store.delete(session);
+      if (!flight.cancelled) await this.#deleteIfUnchanged(session, cached);
       if (err instanceof OidcError) throw err;
       throw new OidcError('protocol', `the refresh failed: ${(err as Error).message}`, { cause: err });
     }
+    // The renewed tokens replace the entry only if it is still the one this refresh started from:
+    // a sign-out (removeSession) or a newer sign-in under the same id while the request was out wins.
+    const removed = () => new OidcError('validation', 'the session was removed while its tokens were being refreshed; sign in again');
+    if (flight.cancelled) throw removed();
+    const current = await this.#store.get(session);
+    if (flight.cancelled || !current) throw removed();
+    if (!sameEntry(current, cached)) return accessTokenOf(current);
     const renewed = cachedFrom(login);
     await this.#store.set(session, renewed);
     return accessTokenOf(renewed);
+  }
+
+  /** Deletes a session's entry unless a newer sign-in has replaced it meanwhile. */
+  async #deleteIfUnchanged(session: string, cached: CachedSession): Promise<void> {
+    const current = await this.#store.get(session);
+    if (current && sameEntry(current, cached)) await this.#store.delete(session);
   }
 
   /**
@@ -427,16 +497,24 @@ export class RelyingParty {
    * The token is cached until shortly before it expires.
    */
   async clientCredentials(scope = 'ssf.manage'): Promise<ClientCredentials> {
-    const now = Date.now();
-    if (this.#clientCredentials && this.#clientCredentials.scope === scope && this.#clientCredentials.until > now) {
+    if (this.#clientCredentials && this.#clientCredentials.scope === scope && this.#clientCredentials.until > Date.now()) {
       return this.#clientCredentials.token;
     }
-    const body = new URLSearchParams({ grant_type: 'client_credentials', scope });
-    const tokens = await this.#token(body);
-    const token = credentialsFrom(tokens);
-    const until = token.expiresAt ? token.expiresAt.getTime() - 30_000 : now + 60_000;
-    this.#clientCredentials = { scope, token, until };
-    return token;
+    // One request per scope at a time: concurrent callers share the one in flight.
+    const running = this.#clientCredentialsFetch.get(scope);
+    if (running) return running;
+    const fetching = (async () => {
+      const body = new URLSearchParams({ grant_type: 'client_credentials', scope });
+      const tokens = await this.#token(body);
+      const token = credentialsFrom(tokens);
+      const until = token.expiresAt ? token.expiresAt.getTime() - 30_000 : Date.now() + 60_000;
+      this.#clientCredentials = { scope, token, until };
+      return token;
+    })().finally(() => {
+      if (this.#clientCredentialsFetch.get(scope) === fetching) this.#clientCredentialsFetch.delete(scope);
+    });
+    this.#clientCredentialsFetch.set(scope, fetching);
+    return fetching;
   }
 
   /**
@@ -529,12 +607,14 @@ export class RelyingParty {
 
   async #idToken(token: string, extra: { nonce?: string; accessToken?: string; code?: string; maxAge?: number;
     previousSub?: string; algorithms?: string[]; acrValues?: string[]; requireTypAndAtHash?: boolean }): Promise<Record<string, unknown>> {
+    const jwks = await this.#keys();
+    const version = this.#jwksVersion;
     const checks = {
       requireTypAndAtHash: this.config.requireIdTokenTypAndAtHash,
       issuer: this.metadata.issuer,
       clientId: this.config.clientId,
       algorithms: extra.algorithms ?? this.#algorithms,
-      jwks: await this.#keys(),
+      jwks,
       clockToleranceSec: this.config.clockToleranceSec,
       maxIdTokenAgeSec: this.config.maxIdTokenAgeSec,
       ...(this.config.clientSecret ? { clientSecret: this.config.clientSecret } : {}),
@@ -544,15 +624,24 @@ export class RelyingParty {
       return await validateIdToken(token, checks);
     } catch (err) {
       if (!(err instanceof OidcError) || err.code !== 'signature') throw err;
-      this.#jwks = undefined;
-      return validateIdToken(token, { ...checks, jwks: await this.#keys(true) });
+      // The provider may have rotated its keys. Refetch once, unless another caller already has
+      // since these keys were read; the cached keys stay in use until the new set arrives.
+      const fresh = this.#jwksVersion !== version ? await this.#keys() : await this.#keys(true);
+      return validateIdToken(token, { ...checks, jwks: fresh });
     }
   }
 
+  /** The provider's keys. One fetch at a time: concurrent callers share the one in flight. */
   async #keys(force = false): Promise<JWTVerifyGetKey> {
     if (!force && this.#jwks) return this.#jwks;
-    this.#jwks = await fetchJwks(this.metadata.jwks_uri, this.tls());
-    return this.#jwks;
+    this.#jwksFetch ??= fetchJwks(this.metadata.jwks_uri, this.tls()).then((keys) => {
+      this.#jwks = keys;
+      this.#jwksVersion += 1;
+      return keys;
+    }).finally(() => {
+      this.#jwksFetch = undefined;
+    });
+    return this.#jwksFetch;
   }
 
   async #token(body: URLSearchParams): Promise<TokenResponse> {
@@ -622,6 +711,11 @@ function formResult(url: string, answer: HttpAnswer, doc: Record<string, unknown
     throw new OidcError('protocol', `${url} answered ${answer.status}${oauthError ? `: ${oauthError}` : ''}${description ? `: ${description}` : ''}`, oauthError ? { oauthError } : {});
   }
   return doc;
+}
+
+/** Whether a store entry is still the sign-in a refresh started from (a shared store may return copies). */
+function sameEntry(a: CachedSession, b: CachedSession): boolean {
+  return a.accessToken === b.accessToken && a.refreshToken === b.refreshToken && a.subject === b.subject;
 }
 
 function cachedFrom(login: OidcLogin): CachedSession {

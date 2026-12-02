@@ -29,6 +29,10 @@ export interface SessionIndex {
   byPerson(person: string): string[] | Promise<string[]>;
   byEmail(email: string): string[] | Promise<string[]>;
   byIdpSession(idpSession: string): string[] | Promise<string[]>;
+  /** Every session still live, when the index can list them. */
+  list?(): TrackedSession[] | Promise<TrackedSession[]>;
+  /** One session, when the index can read it back. */
+  get?(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
 }
 
 /** One process's memory, bounded: expired sessions go first, then the oldest. */
@@ -81,6 +85,20 @@ export class MemorySessionIndex implements SessionIndex {
 
   byIdpSession(idpSession: string): string[] {
     return this.#find((session) => session.idpSession === idpSession);
+  }
+
+  list(): TrackedSession[] {
+    return this.#find(() => true).map((id) => this.#sessions.get(id)!);
+  }
+
+  get(localId: string): TrackedSession | undefined {
+    const session = this.#sessions.get(localId);
+    if (!session) return undefined;
+    if (session.expiresAt && session.expiresAt.getTime() <= Date.now()) {
+      this.#sessions.delete(localId);
+      return undefined;
+    }
+    return session;
   }
 }
 
