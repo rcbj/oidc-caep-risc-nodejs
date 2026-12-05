@@ -10,7 +10,7 @@ The browser library is [oidc-caep-client](https://github.com/rcbj/oidc-caep-clie
 
 Documentation: <https://rcbj.github.io/oidc-caep-risc-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite on 22.18.0 and 24.22.1.
+Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. The engines field still allows 22.18.
 
 ## Layout
 
@@ -45,21 +45,16 @@ Keep the transaction (`state`, nonce, code verifier, requested `acrValues`) unti
 ## Tests
 
 ```sh
-npm ci
-npm test
-npm run build
-npm run version:check
+docker build --target test .
 ```
 
-`npm test` builds the library first (`pretest`: `scripts/demo-errors.test.ts` runs the demo, which imports the built package), then runs `node:test` on the TypeScript sources in `packages/oidc-caep-risc-nodejs/test` and on `scripts/*.test.ts`. The library tests use a stub provider and a stub transmitter. `version:check` fails unless every manifest is `M.N.0`.
+That stage runs `npm test` and the manifest check. `npm test` builds the library first (`pretest`: `scripts/demo-errors.test.ts` runs the demo, which imports the built package), then runs `node:test` on the TypeScript sources in `packages/oidc-caep-risc-nodejs/test` and on `scripts/*.test.ts`. The library tests use a stub provider and a stub transmitter. `version:check` fails unless every manifest is `M.N.0`. The parent build stage already runs `npm run build`. The test stage is not the default target, so `docker build .` and `docker compose build` still produce the demo.
 
-The unit suite is `docker build --target test .`. That stage runs `npm test` in the image. It is not the default target, so `docker build .` and `docker compose build` still produce the demo.
-
-`.github/workflows/tests.yml` also builds the demo image and checks what it serves. That job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks what it serves. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 
 `python3 scripts/live_iya_sts.py` signs the demo in to a fresh iya-sts in memory mode, with persistence and clustering off and no request workers, unless `IYA_STS_URL` is already set. It uses the host's Python and Docker. It does not import this library and does not run Node on the host. It copies the checkout to a scratch build context, builds the demo image, runs `scripts/configure-iya-sts.ts` inside it (`docker run --network host`), which writes the `tlsCa` chain into the context, then builds the image again, checks it carries that chain (and nothing else from `demo/generated`), and starts the demo with only the client secret mounted and `TLS_CA_REFRESH=0`. It never rewrites `tlsCa` or fetches the CA for the demo. The demo container is `oidc-caep-risc-nodejs-live-demo`. `IYA_STS_URL` uses a running iya-sts and does not stop it. `IYA_STS_IMAGE` starts a fresh `iya-sts-live-oidc-caep-risc-nodejs` container from that image. With neither, it clones and builds iya-sts main, which is what the nightly run does. `LIVE_STS_PORT` (default 18545) and `LIVE_DEMO_PORT` (default 18645) pick the ports. A second run against an iya-sts that already has the client fails, so use a fresh one. Do not bind port 3000, 8081, or 18481 to 18495. `--pep` mounts `demo/oidc.json` so the pep section survives the container, mounts `pep-key.pem` read-only into the demo, checks the two pages and the username, then restarts with `oidc.pep-local.json` and requires the policy change to arrive as `pep-policies-changed`. `--ui` and `--authzen` run `scripts/live_ui.py` and `scripts/live_authzen.py`. The nightly does not pass `--pep`.
 
-`.github/workflows/nightly.yml` runs `docker build --target test .`, then the live script, on the cron `3 6 * * *` and on `workflow_dispatch`. `tests.yml` stays the push and pull-request CI.
+`.github/workflows/nightly.yml` runs `docker build --target test .`, then the live script, on the cron `3 6 * * *` and on `workflow_dispatch`. `tests.yml` runs that same build on every push and pull request.
 
 ## The iya-sts trust chain (`tlsCa`)
 
