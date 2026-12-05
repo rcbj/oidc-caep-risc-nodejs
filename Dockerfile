@@ -39,7 +39,7 @@ COPY demo/oidc.json demo/oidc.json
 COPY demo/server.ts demo/server.ts
 COPY demo/sections.ts demo/sections.ts
 COPY demo/public demo/public
-RUN npm test
+RUN npm test && node scripts/version.mjs --check-manifests
 
 FROM node:26.13.1-alpine
 ENV NODE_ENV=production
