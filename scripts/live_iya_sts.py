@@ -556,7 +556,7 @@ def wait_for(driver, predicate, what):
 
 
 # The embedded PEP. Names match scripts/configure-iya-sts.ts.
-PEP_NAME = "pep-oidc-demo"
+PEP_NAME = "pep-oidc-caep-risc-nodejs-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_LOCAL_CONFIG = "oidc.pep-local.json"
 PEP_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed"

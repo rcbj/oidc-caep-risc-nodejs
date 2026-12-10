@@ -47,7 +47,7 @@ export const SSF_ROLES = [
 export const GRANTS = ['authorization_code', 'refresh_token', 'client_credentials'] as const;
 
 export const PEP_MODES = ['central', 'local'] as const;
-export const PEP_NAME = 'pep-oidc-demo';
+export const PEP_NAME = 'pep-oidc-caep-risc-nodejs-demo';
 /** Beside the configuration file: demo/generated/pep-key.pem when the file is demo/oidc.json. */
 export const PEP_KEY = 'generated/pep-key.pem';
 /** What the pep section names. The demo process's cwd is the repository (or /app in the image). */
@@ -127,7 +127,7 @@ export function usage(): string {
                   subject.acr, the application's own policy, and a pep section written into the
                   configuration. Run it again to switch modes: an existing key and account are kept,
                   and the script's own policy is written again; any other policy is left alone.
-  --pep-name      The PEP's service account (default: pep-oidc-demo).
+  --pep-name      The PEP's service account (default: pep-oidc-caep-risc-nodejs-demo).
   --dry-run       Print what would be done, and send nothing. Does not write a secret or a key.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.`;

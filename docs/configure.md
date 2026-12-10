@@ -36,7 +36,7 @@ When the configuration sets `signals` to `false`, those two scopes are ignored e
 
 It also turns on `authn.multipleAccounts`, so one browser can hold several signed-in people. Without that, iya-sts ends the first person's session when the next one signs in, and the CAEP event ends that account in the demo.
 
-`--pep` (a bare `--pep` is `local`; or `--pep central`) also sets up the embedded PEP and writes its `pep` section. `--pep-name` names the service account (default `pep-oidc-demo`). With a test user, with or without `--pep`, the script gives that user `attr1=abc123`. `--dry-run` prints the plan and does not make a key. The steps are [Using the iya-sts Remote PEP](remote-pep.md).
+`--pep` (a bare `--pep` is `local`; or `--pep central`) also sets up the embedded PEP and writes its `pep` section. `--pep-name` names the service account (default `pep-oidc-caep-risc-nodejs-demo`). With a test user, with or without `--pep`, the script gives that user `attr1=abc123`. `--dry-run` prints the plan and does not make a key. The steps are [Using the iya-sts Remote PEP](remote-pep.md).
 
 ## The secret, and running it again
 

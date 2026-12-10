@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_NAME, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
 
@@ -196,9 +196,12 @@ describe('configure-iya-sts', () => {
     assert.equal(parseArgs(['--pep'], {}).pep, 'local');
     assert.equal(parseArgs(['--pep', 'central'], {}).pep, 'central');
     assert.equal(parseArgs(['--pep', 'local', '--pep-name', 'pep-other'], {}).pepName, 'pep-other');
+    // Each language's demo has its own PEP account: a shared one is re-bound by whichever installs last.
+    assert.equal(PEP_NAME, 'pep-oidc-caep-risc-nodejs-demo');
+    assert.equal(parseArgs([], {}).pepName, PEP_NAME);
     assert.throws(() => parseArgs(['--pep', 'edge'], {}), /--pep must be central or local/);
     const files = filesOf(config, 'http://localhost:3000');
-    const lines = pepPlan(files, 'https://localhost:8081', 'pep-oidc-demo', 'local');
+    const lines = pepPlan(files, 'https://localhost:8081', 'pep-oidc-caep-risc-nodejs-demo', 'local');
     assert.match(lines.join('\n'), /subject\.acr -> urn:example:acr/);
     assert.match(lines.join('\n'), new RegExp(PEP_EVENT));
     assert.match(lines.join('\n'), new RegExp(PEP_KEY_IN_SECTION.replaceAll('.', '\\.')));
@@ -211,10 +214,10 @@ describe('configure-iya-sts', () => {
     assert.match(ordersPolicy('pepdemolocked', 'deny'), /deny\n/);
     const target = join(dir, 'with-pep.json');
     writeFileSync(target, JSON.stringify({ clientId: 'app', keep: true }));
-    writePepSection(target, 'pep-oidc-demo', 'local');
+    writePepSection(target, 'pep-oidc-caep-risc-nodejs-demo', 'local');
     const written = JSON.parse(readFileSync(target, 'utf8')) as { keep: boolean; pep: { name: string; mode: string; assertionKey: string } };
     assert.equal(written.keep, true);
-    assert.deepEqual(written.pep, { name: 'pep-oidc-demo', mode: 'local', assertionKey: PEP_KEY_IN_SECTION });
+    assert.deepEqual(written.pep, { name: 'pep-oidc-caep-risc-nodejs-demo', mode: 'local', assertionKey: PEP_KEY_IN_SECTION });
   });
 
   it('makes the PEP key 0600 under umask 077, and restores the umask', { skip: process.platform === 'win32' }, () => {
