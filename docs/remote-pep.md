@@ -49,7 +49,7 @@ api groups/add-member '{"group":"remote-peps","member":"pep-orders"}'
 
 Console: **Users → New user** (tick **Service account**), then the `remote-peps` group's **Add member**.
 
-The demo's account is `pep-oidc-demo` unless `--pep-name` names another.
+The demo's account is `pep-oidc-caep-risc-nodejs-demo` unless `--pep-name` names another.
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
@@ -270,7 +270,7 @@ docker compose up --build
 
 This registers the client as without `--pep`, then does steps 2 to 6 (a bare `--pep` is `local`):
 
-- the service account `pep-oidc-demo` (`--pep-name`) in `remote-peps`;
+- the service account `pep-oidc-caep-risc-nodejs-demo` (`--pep-name`) in `remote-peps`;
 - a P-256 key in `demo/generated/pep-key.pem`, made with `openssl` (0600, never printed, mounted by Compose and never in the image), certified from its own request with the PEP bound to the demo's application;
 - the catalogue row `subject.acr` → `urn:example:acr`;
 - the demo application's own policy, which it then enforces, so the realm's root is untouched: `read` on an `order` when the sign-in carried an `acr`, `read` on `attribute-protected` when the person's `attr1` is `abc123`, and a deny for everything else;
