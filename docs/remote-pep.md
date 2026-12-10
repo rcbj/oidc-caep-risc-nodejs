@@ -115,7 +115,7 @@ npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2
 
 A `pep` section without the package installed is refused at `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`. The same spec is in `devDependencies` (this repository's tests run against it) and in the demo's `dependencies` (the demo image runs the PEP); `package-lock.json` resolves all three to that commit. The images install with `--ignore-scripts`, which skips the package's `prepare`, so `scripts/ensure-iya-pep.mjs` builds its `dist` for them.
 
-The package is not on npm yet. Do not merge this library's PEP work to `main` until it is. `develop` may be ahead of `main`. Publishing stays main-only.
+iya-pep is also on npm as [`iya-pep`](https://www.npmjs.com/package/iya-pep) (latest 0.1.1), and this library's PEP work is on `main`. The library still names the commit above rather than a registry version; moving it to the registry version is owed. Publishing stays main-only.
 
 A section that names no `mode` is `local`. Both modes are in the one dependency. JSON members are camelCase.
 
