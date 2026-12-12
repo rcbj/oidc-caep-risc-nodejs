@@ -1,6 +1,6 @@
 # oidc-caep-risc-nodejs
 
-A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`jose`](https://github.com/panva/jose) (for signing client assertions and DPoP proofs; every signature this client verifies is checked with node:crypto), and, only to enable the embedded PEP, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit: `npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`. iya-pep is also on npm as `iya-pep`, but this library still names that commit. A process with no `pep` section does not load it; a `pep` section without it is refused at `RelyingParty.create`. `decide` and `decideSession` answer with the package's `Decision` instance; its type is exported as `Decision`, the package's members written out so the declarations do not need the package. Everything else is `node:crypto`, `node:http` and `node:https`.
+A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node.js 24.8+, the engines floor). Runtime dependencies: [`jose`](https://github.com/panva/jose) (for signing client assertions and DPoP proofs; every signature this client verifies is checked with node:crypto), and, only to enable the embedded PEP, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit: `npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`. iya-pep is also on npm as `iya-pep`, but this library still names that commit. A process with no `pep` section does not load it; a `pep` section without it is refused at `RelyingParty.create`. `decide` and `decideSession` answer with the package's `Decision` instance; its type is exported as `Decision`, the package's members written out so the declarations do not need the package. Everything else is `node:crypto`, `node:http` and `node:https`.
 
 The client is confidential. `token_endpoint_auth_method` of `none` is refused. A public client belongs in [oidc-caep-client](https://github.com/rcbj/oidc-caep-client), which is a browser application. The discovery URL and the default scopes here are the same ones that project uses.
 
@@ -42,7 +42,7 @@ const token = await rp.accessToken(mySessionId);   // { accessToken, tokenType: 
 From JavaScript it is the same without the types:
 
 ```js
-const { RelyingParty } = await import('oidc-caep-risc-nodejs');   // or require('oidc-caep-risc-nodejs') on Node 22.12+
+const { RelyingParty } = await import('oidc-caep-risc-nodejs');   // or require('oidc-caep-risc-nodejs') on Node.js 24.8+
 ```
 
 ## The configuration
@@ -103,14 +103,87 @@ Names follow oidc-caep-client where the two overlap (`metadataUrl`, `client_id`,
 The ID token (and a signed UserInfo response) is verified with node:crypto (`src/ssf/jws.ts`, the same verifier as the Security Event Tokens) against the provider's JWKS, fetched with this process's TLS settings:
 
 - `alg` is the pinned one, or one of `idTokenSigningAlgs` (default `RS256`) that the provider advertises. `none` is refused. HMAC (`HS256`, `HS384`, `HS512`) is refused unless it was named, and then the client secret is the key and must be at least the hash's length (RFC 7518 section 3.2).
-- The algorithms (`ASYMMETRIC_JWS_ALGS`): `RS256` `RS384` `RS512` `PS256` `PS384` `PS512`; `ES256` `ES384` `ES512` and `ES256K` (secp256k1, RFC 8812), the key's `crv` matching; `EdDSA` on Ed25519 **and Ed448**, the key's `crv` deciding (and `Ed25519` for an Ed25519 key only); `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` (FIPS 204, `AKP` keys bound to the same `alg`); `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` (FIPS 205); and the composites `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (draft-ietf-jose-pq-composite-sigs -07 and -03; both ECDSA encodings read; both halves must verify). The key is chosen by `kid` and must fit the algorithm. RSA keys under 2048 bits are refused. The post-quantum algorithms need Node.js 24.7 or later (OpenSSL 3.5); on an older Node.js they are not on the list. `test/sig-interop.test.ts` and `test/id-token-algorithms.test.ts` run every one against interop vectors made by iya-sts's signer and through a sign-in.
+- The algorithms (`ASYMMETRIC_JWS_ALGS`, and HMAC when named) and the key rules are in [Signature algorithms](#signature-algorithms).
 - `typ` is `JWT` or `application/jwt`, in any case; `requireIdTokenTypAndAtHash: false` also lets it be absent. `at+jwt`, `secevent+jwt`, and a header with `crit` are refused.
 - `iss`, `aud` (and `azp` when the audience has more than this client), `nonce`, `exp`, `iat` within `maxIdTokenAgeSec` and not more than `clockToleranceSec` in the future, and `auth_time` when `max_age` was sent.
 - `acr`, when `acr_values` was requested: present, and one of the requested values. A refresh does not check `acr` again.
-- `at_hash` against the access token (the left half of the hash iya-sts uses for the `alg`, from an explicit table: SHA-256/384/512 for RS/PS/ES/HS by size and SHA-256 for ES256K; SHA-512 for EdDSA on both curves; ML-DSA-44/65/87 SHA-256/384/512; SLH-DSA SHA-256; the ES256 composites SHA-256, the ES384 ones SHA-384, the Ed25519 ones SHA-512; ML-DSA-87-Ed448 SHAKE256 with a 114-octet output; anything else SHA-256): required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
+- `at_hash` against the access token (the left half of the hash iya-sts uses for the `alg`, from the table in [Signature algorithms](#signature-algorithms)): required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
 - A refresh that returns a new ID token must name the same `sub`.
 
 `clientCredentials(scope)` takes an access token for the application itself, with a DPoP proof when DPoP is in use. The demo's receiver uses it with `ssf.manage`, through `signalsRequest`.
+
+## Signature algorithms
+
+Every signature this client verifies (an ID token, a signed UserInfo response, a Security Event Token) goes through one verifier, `src/ssf/jws.ts`, with node:crypto. `ASYMMETRIC_JWS_ALGS` is its list of asymmetric algorithms. An ID token or signed UserInfo response is accepted only with an algorithm in `idTokenSigningAlgs` (default `["RS256"]`) or the pinned `idTokenSignedResponseAlg`, and the provider must advertise it; a SET may use any algorithm on `ASYMMETRIC_JWS_ALGS`.
+
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5, SHA-256 | ID tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `RS384` | RSASSA-PKCS1-v1_5, SHA-384 | ID tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `RS512` | RSASSA-PKCS1-v1_5, SHA-512 | ID tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | ID tokens, signed UserInfo, SETs | salt = hash length; RSA key of 2048 bits or more |
+| `PS384` | RSASSA-PSS, SHA-384 | ID tokens, signed UserInfo, SETs | salt = hash length; RSA key of 2048 bits or more |
+| `PS512` | RSASSA-PSS, SHA-512 | ID tokens, signed UserInfo, SETs | salt = hash length; RSA key of 2048 bits or more |
+| `ES256` | ECDSA P-256, SHA-256 | ID tokens, signed UserInfo, SETs | `crv` must be `P-256`; the signature is raw `r` then `s` |
+| `ES384` | ECDSA P-384, SHA-384 | ID tokens, signed UserInfo, SETs | `crv` must be `P-384` |
+| `ES512` | ECDSA P-521, SHA-512 | ID tokens, signed UserInfo, SETs | `crv` must be `P-521` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | ID tokens, signed UserInfo, SETs | `crv` must be `secp256k1` |
+| `EdDSA` | EdDSA (RFC 8037) on Ed25519 and Ed448 | ID tokens, signed UserInfo, SETs | the key's `crv` decides the curve |
+| `Ed25519` | EdDSA on Ed25519 (RFC 9864) | ID tokens, signed UserInfo, SETs | an Ed25519 key only |
+| `ML-DSA-44` | ML-DSA (FIPS 204) | ID tokens, signed UserInfo, SETs | `AKP` key (RFC 9964) with the same `alg`; pure, empty context |
+| `ML-DSA-65` | ML-DSA (FIPS 204) | ID tokens, signed UserInfo, SETs | as `ML-DSA-44` |
+| `ML-DSA-87` | ML-DSA (FIPS 204) | ID tokens, signed UserInfo, SETs | as `ML-DSA-44` |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205) | ID tokens, signed UserInfo, SETs | `AKP` key with the same `alg`; pure, empty context |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205) | ID tokens, signed UserInfo, SETs | as `SLH-DSA-SHA2-128s` |
+| `ML-DSA-44-ES256` | composite ML-DSA-44 + ECDSA P-256 | ID tokens, signed UserInfo, SETs | draft name |
+| `ML-DSA-65-ES256` | composite ML-DSA-65 + ECDSA P-256 | ID tokens, signed UserInfo, SETs | draft name |
+| `ML-DSA-65-ES384` | composite ML-DSA-65 + ECDSA P-384 | ID tokens, signed UserInfo, SETs | draft name |
+| `ML-DSA-87-ES384` | composite ML-DSA-87 + ECDSA P-384 | ID tokens, signed UserInfo, SETs | draft name |
+| `ML-DSA-44-Ed25519` | composite ML-DSA-44 + Ed25519 | ID tokens, signed UserInfo, SETs | draft name |
+| `ML-DSA-65-Ed25519` | composite ML-DSA-65 + Ed25519 | ID tokens, signed UserInfo, SETs | draft name (-03) |
+| `ML-DSA-87-Ed448` | composite ML-DSA-87 + Ed448 | ID tokens, signed UserInfo, SETs | draft name (-03) |
+| `HS256` | HMAC SHA-256 | ID tokens and signed UserInfo, only when named in `idTokenSigningAlgs` | the client secret is the key, at least 32 octets; never on a SET |
+| `HS384` | HMAC SHA-384 | ID tokens and signed UserInfo, only when named in `idTokenSigningAlgs` | the client secret is the key, at least 48 octets; never on a SET |
+| `HS512` | HMAC SHA-512 | ID tokens and signed UserInfo, only when named in `idTokenSigningAlgs` | the client secret is the key, at least 64 octets; never on a SET |
+
+- **Composites** (draft-ietf-jose-pq-composite-sigs): the -07 and the -03 encodings are both accepted (ECDSA public key `0x04 || x || y` with a DER signature, or `x || y` with `r || s`), and both halves must verify. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered (RFC 9964); the composite names are still draft names.
+- **Keys** are chosen by `kid` from the published JWKS, never from the token, and must fit the algorithm: an EC key on the algorithm's curve, an `OKP` key whose `crv` the algorithm uses, an `AKP` key whose `alg` is the algorithm. An RSA key under 2048 bits is refused.
+- **Refused:** `none`, always; `HS256`, `HS384`, `HS512` on a SET (a transmitter signs with its private key), and on an ID token unless named. A header with `crit` is refused.
+- **HMAC client secret:** at least as long as the hash: 32 octets for `HS256`, 48 for `HS384`, 64 for `HS512` (RFC 7518 section 3.2). A client registered with a shorter secret needs a new one.
+- **Runtime:** node:crypto alone, with the OpenSSL 3.5 Node.js bundles; `jose` is used only to sign (client assertions and DPoP proofs), never to verify. Node.js 24.8.0 or later (`engines: >=24.8.0`): it is the oldest Node.js 24 that verifies ML-DSA with a context string and reads SLH-DSA keys. CI runs the suite on 24.8.0 as well as on the Node 26.13.1 image.
+- **Interop:** `test/sig-interop.test.ts` runs every algorithm against vectors produced by iya-sts's own signer (`test/fixtures/sig-interop`), through the verifier and through the receiver's poll, and fails if an algorithm on the list has no passing vector. `test/id-token-algorithms.test.ts` signs in once per algorithm on `ASYMMETRIC_JWS_ALGS`, `at_hash` included.
+
+`at_hash` and `c_hash` are the left half of the hash below, base64url (`CLAIM_HASH` in `src/id-token.ts`, the hashes iya-sts uses; no standard defines them for the post-quantum and composite algorithms, so it is an explicit table, never digits read from the name):
+
+| `alg` | Hash |
+|---|---|
+| `RS256` | SHA-256 |
+| `RS384` | SHA-384 |
+| `RS512` | SHA-512 |
+| `PS256` | SHA-256 |
+| `PS384` | SHA-384 |
+| `PS512` | SHA-512 |
+| `ES256` | SHA-256 |
+| `ES384` | SHA-384 |
+| `ES512` | SHA-512 |
+| `ES256K` | SHA-256 |
+| `EdDSA` | SHA-512 (both curves) |
+| `Ed25519` | SHA-512 |
+| `ML-DSA-44` | SHA-256 |
+| `ML-DSA-65` | SHA-384 |
+| `ML-DSA-87` | SHA-512 |
+| `SLH-DSA-SHA2-128s` | SHA-256 |
+| `SLH-DSA-SHAKE-128s` | SHA-256 |
+| `ML-DSA-44-ES256` | SHA-256 |
+| `ML-DSA-65-ES256` | SHA-256 |
+| `ML-DSA-65-ES384` | SHA-384 |
+| `ML-DSA-87-ES384` | SHA-384 |
+| `ML-DSA-44-Ed25519` | SHA-512 |
+| `ML-DSA-65-Ed25519` | SHA-512 |
+| `ML-DSA-87-Ed448` | SHAKE256, 114-octet output |
+| `HS256` | SHA-256 |
+| `HS384` | SHA-384 |
+| `HS512` | SHA-512 |
 
 ## DPoP
 

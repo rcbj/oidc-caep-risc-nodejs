@@ -30,7 +30,7 @@ The defaults hold the client to a strict profile, and each can be named in the f
 | `par` | `auto` | Pushed authorization when the provider has an endpoint for it; always when the provider sets `require_pushed_authorization_requests` (then `never` fails at creation). |
 | `dpop` | `auto` | DPoP-bound tokens when the provider advertises `ES256` in `dpop_signing_alg_values_supported`. `always` fails at creation when it does not; `never` sends no proofs. |
 | `dpopKey` | a key made at creation | A P-256 PEM (a path, `file:` or `env:`), for several processes that share sign-ins. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, each also advertised by the provider. `none` never; HMAC only when named. `idTokenSignedResponseAlg` pins one. Any of `ASYMMETRIC_JWS_ALGS`: RSA, ECDSA (incl. ES256K), EdDSA on Ed25519 or Ed448, ML-DSA, SLH-DSA, composite ML-DSA. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, each also advertised by the provider. `none` never; HMAC only when named. `idTokenSignedResponseAlg` pins one. Any of `ASYMMETRIC_JWS_ALGS`, or `HS256`/`HS384`/`HS512`: [Signature algorithms](../README.md#signature-algorithms). |
 | `requireIdTokenTypAndAtHash` | `true` | `typ` (`JWT` or `application/jwt`) and `at_hash` are required. `false` checks them only when present. |
 | `acrValues` | — | `acr_values` on every request; the ID token's `acr` must be one of them. |
 | `clockToleranceSec` | `30` | Clock skew allowed; an `iat` further in the future is refused. |
