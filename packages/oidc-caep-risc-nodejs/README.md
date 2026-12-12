@@ -107,7 +107,7 @@ The ID token (and a signed UserInfo response) is verified with node:crypto (`src
 - `typ` is `JWT` or `application/jwt`, in any case; `requireIdTokenTypAndAtHash: false` also lets it be absent. `at+jwt`, `secevent+jwt`, and a header with `crit` are refused.
 - `iss`, `aud` (and `azp` when the audience has more than this client), `nonce`, `exp`, `iat` within `maxIdTokenAgeSec` and not more than `clockToleranceSec` in the future, and `auth_time` when `max_age` was sent.
 - `acr`, when `acr_values` was requested: present, and one of the requested values. A refresh does not check `acr` again.
-- `at_hash` against the access token (the left half of the `alg`'s hash; SHA-512 for EdDSA on Ed25519, SHAKE256 for Ed448): required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
+- `at_hash` against the access token (the left half of the hash iya-sts uses for the `alg`, from an explicit table: SHA-256/384/512 for RS/PS/ES/HS by size and SHA-256 for ES256K; SHA-512 for EdDSA on both curves; ML-DSA-44/65/87 SHA-256/384/512; SLH-DSA SHA-256; the ES256 composites SHA-256, the ES384 ones SHA-384, the Ed25519 ones SHA-512; ML-DSA-87-Ed448 SHAKE256 with a 114-octet output; anything else SHA-256): required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
 - A refresh that returns a new ID token must name the same `sub`.
 
 `clientCredentials(scope)` takes an access token for the application itself, with a DPoP proof when DPoP is in use. The demo's receiver uses it with `ssf.manage`, through `signalsRequest`.

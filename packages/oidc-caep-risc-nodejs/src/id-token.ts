@@ -41,26 +41,41 @@ function same(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-/** The hash half an `at_hash` or `c_hash` is: base64url of the left half of the digest the `alg` names. */
-export function hashClaim(value: string, alg: string, crv?: string): string {
-  // EdDSA: SHA-512 for Ed25519, SHAKE256 with a 114-octet output for Ed448 (OIDC Core errata 2).
-  if (alg === 'EdDSA' && crv === 'Ed448') {
-    return createHash('shake256', { outputLength: 114 }).update(value).digest().subarray(0, 57).toString('base64url');
-  }
-  const name = alg === 'EdDSA' || alg === 'Ed25519' ? 'sha512'
-    : alg.includes('384') ? 'sha384'
-      : alg.includes('512') ? 'sha512'
-        : 'sha256';
-  const digest = createHash(name).update(value).digest();
+/**
+ * The hash behind `at_hash` / `c_hash` for each `alg`, as iya-sts computes it. No standard defines it for
+ * the post-quantum and composite algorithms, so this is an explicit table, never a rule read from the
+ * digits in the name (that would give ML-DSA-65, ML-DSA-87 and the Ed25519 composites the wrong hash).
+ * EdDSA is SHA-512 on Ed25519 and Ed448 alike: iya-sts does not switch on the curve. `Ed25519` (RFC
+ * 9864, never emitted by iya-sts in JOSE) is SHA-512 as EdDSA on that curve is. Anything else: SHA-256.
+ */
+const CLAIM_HASH: Readonly<Record<string, 'sha256' | 'sha384' | 'sha512' | 'shake256-114'>> = Object.freeze({
+  RS256: 'sha256', PS256: 'sha256', ES256: 'sha256', HS256: 'sha256', ES256K: 'sha256',
+  RS384: 'sha384', PS384: 'sha384', ES384: 'sha384', HS384: 'sha384',
+  RS512: 'sha512', PS512: 'sha512', ES512: 'sha512', HS512: 'sha512',
+  EdDSA: 'sha512', Ed25519: 'sha512',
+  'ML-DSA-44': 'sha256', 'ML-DSA-65': 'sha384', 'ML-DSA-87': 'sha512',
+  'SLH-DSA-SHA2-128s': 'sha256', 'SLH-DSA-SHAKE-128s': 'sha256',
+  'ML-DSA-44-ES256': 'sha256', 'ML-DSA-65-ES256': 'sha256',
+  'ML-DSA-65-ES384': 'sha384', 'ML-DSA-87-ES384': 'sha384',
+  'ML-DSA-44-Ed25519': 'sha512', 'ML-DSA-65-Ed25519': 'sha512',
+  'ML-DSA-87-Ed448': 'shake256-114',
+});
+
+/** The hash half an `at_hash` or `c_hash` is: base64url of the left half of the digest `alg` names (CLAIM_HASH). */
+export function hashClaim(value: string, alg: string): string {
+  const name = Object.hasOwn(CLAIM_HASH, alg) ? CLAIM_HASH[alg]! : 'sha256';
+  const digest = name === 'shake256-114'
+    ? createHash('shake256', { outputLength: 114 }).update(value).digest()
+    : createHash(name).update(value).digest();
   return digest.subarray(0, digest.length / 2).toString('base64url');
 }
 
-function checkHash(claim: unknown, value: string, alg: string, name: string, required = false, crv?: string): void {
+function checkHash(claim: unknown, value: string, alg: string, name: string, required = false): void {
   if (claim === undefined) {
     if (required) throw new OidcError('validation', `the ID token has no ${name}, and this client requires it`);
     return;
   }
-  if (typeof claim !== 'string' || !same(claim, hashClaim(value, alg, crv))) {
+  if (typeof claim !== 'string' || !same(claim, hashClaim(value, alg))) {
     throw new OidcError('validation', `the ID token's ${name} does not match`);
   }
 }
@@ -116,7 +131,6 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
     owner: 'the provider',
   });
   const payload = verified.payload;
-  const crv = typeof verified.jwk?.crv === 'string' ? verified.jwk.crv : undefined;
   checkRegisteredClaims(payload, checks);
   if (typeof payload.sub !== 'string' || !payload.sub) throw new OidcError('validation', 'the ID token has no sub');
   if (typeof payload.iat !== 'number') throw new OidcError('validation', 'the ID token has no iat');
@@ -139,8 +153,8 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
   if (checks.previousSub !== undefined && payload.sub !== checks.previousSub) {
     throw new OidcError('validation', 'the refreshed ID token is for a different subject');
   }
-  if (checks.accessToken) checkHash(payload.at_hash, checks.accessToken, alg, 'at_hash', checks.requireTypAndAtHash === true, crv);
-  if (checks.code) checkHash(payload.c_hash, checks.code, alg, 'c_hash', false, crv);
+  if (checks.accessToken) checkHash(payload.at_hash, checks.accessToken, alg, 'at_hash', checks.requireTypAndAtHash === true);
+  if (checks.code) checkHash(payload.c_hash, checks.code, alg, 'c_hash');
   if (checks.acrValues && checks.acrValues.length) {
     if (typeof payload.acr !== 'string' || !payload.acr) throw new OidcError('validation', 'acr_values was requested and the ID token has no acr');
     if (!checks.acrValues.includes(payload.acr)) throw new OidcError('validation', `the ID token acr ${payload.acr} is not one of the requested acr_values`);

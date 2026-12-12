@@ -95,7 +95,7 @@ function signerFor(alg: string, curve?: 'ed25519' | 'ed448'): TestSigner {
     alg,
     jwk: { ...jwk, kid, alg, use: 'sig' },
     sign: signFn,
-    atHash: (value) => hashClaim(value, alg, typeof jwk.crv === 'string' ? jwk.crv : undefined),
+    atHash: (value) => hashClaim(value, alg),
   });
   if (/^(RS|PS)/.test(alg)) {
     const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -163,9 +163,46 @@ describe('ID tokens under every asymmetric algorithm, through a sign-in', { conc
     assert.ok(ASYMMETRIC_JWS_ALGS.every((alg) => iyaSts.has(alg) || alg === 'Ed25519'));
   });
 
-  it('hashes at_hash with SHAKE256 for an Ed448 key', () => {
-    const expected = createHash('shake256', { outputLength: 114 }).update('token').digest().subarray(0, 57).toString('base64url');
-    assert.equal(hashClaim('token', 'EdDSA', 'Ed448'), expected);
-    assert.equal(hashClaim('token', 'EdDSA', 'Ed25519'), hashClaim('token', 'EdDSA'));
+});
+
+// The hash iya-sts uses for at_hash / c_hash under each alg (SPEC.md addendum). Each expected value is
+// computed here from the table, independently of hashClaim.
+describe('at_hash and c_hash: the hash for each algorithm', () => {
+  const TABLE: [string, string][] = [
+    ['RS256', 'sha256'], ['PS256', 'sha256'], ['ES256', 'sha256'], ['HS256', 'sha256'], ['ES256K', 'sha256'],
+    ['RS384', 'sha384'], ['PS384', 'sha384'], ['ES384', 'sha384'], ['HS384', 'sha384'],
+    ['RS512', 'sha512'], ['PS512', 'sha512'], ['ES512', 'sha512'], ['HS512', 'sha512'],
+    ['EdDSA', 'sha512'],
+    ['ML-DSA-44', 'sha256'], ['ML-DSA-65', 'sha384'], ['ML-DSA-87', 'sha512'],
+    ['SLH-DSA-SHA2-128s', 'sha256'], ['SLH-DSA-SHAKE-128s', 'sha256'],
+    ['ML-DSA-44-ES256', 'sha256'], ['ML-DSA-65-ES256', 'sha256'],
+    ['ML-DSA-65-ES384', 'sha384'], ['ML-DSA-87-ES384', 'sha384'],
+    ['ML-DSA-44-Ed25519', 'sha512'], ['ML-DSA-65-Ed25519', 'sha512'],
+    ['ML-DSA-87-Ed448', 'shake256'],
+    ['something-else', 'sha256'],
+  ];
+  const token = 'jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y';
+  const expected = (hash: string): string => {
+    const digest = hash === 'shake256'
+      ? createHash('shake256', { outputLength: 114 }).update(token, 'ascii').digest()
+      : createHash(hash).update(token, 'ascii').digest();
+    return digest.subarray(0, digest.length / 2).toString('base64url');
+  };
+
+  for (const [alg, hash] of TABLE) {
+    it(`${alg}: ${hash === 'shake256' ? 'SHAKE256, 114 octets, left 57' : hash.toUpperCase()}`, () => {
+      assert.equal(hashClaim(token, alg), expected(hash));
+    });
+  }
+
+  it('covers every algorithm on ASYMMETRIC_JWS_ALGS', () => {
+    const rows = new Set(TABLE.map(([alg]) => alg));
+    assert.deepEqual(ASYMMETRIC_JWS_ALGS.filter((alg) => !rows.has(alg) && alg !== 'Ed25519'), []);
+    assert.equal(hashClaim(token, 'Ed25519'), expected('sha512'));
+  });
+
+  it('EdDSA hashes as SHA-512 whatever the curve', () => {
+    assert.equal(hashClaim(token, 'RS256'), createHash('sha256').update(token).digest().subarray(0, 16).toString('base64url'));
+    assert.equal(hashClaim(token, 'EdDSA'), hashClaim(token, 'RS512'));
   });
 });
