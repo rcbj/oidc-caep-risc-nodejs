@@ -112,9 +112,12 @@ function signerFor(alg: string, curve?: 'ed25519' | 'ed448'): TestSigner {
   }
   const composite = COMPOSITE[alg];
   if (!composite) {
-    // ML-DSA and SLH-DSA: node exports the public key as an AKP JWK.
+    // ML-DSA and SLH-DSA: the AKP JWK's pub is the raw key, the SPKI's trailing octets. Not a JWK export:
+    // Node.js 24.8 (the engines floor) exports ML-DSA but not SLH-DSA as a JWK.
     const { privateKey, publicKey } = generateKeyPairSync(alg.toLowerCase() as 'ml-dsa-44');
-    return finish(publicKey.export({ format: 'jwk' }), (input) => sign(null, input, privateKey));
+    const spki = publicKey.export({ format: 'der', type: 'spki' });
+    const size = alg.startsWith('SLH-DSA') ? 32 : { 'ML-DSA-44': 1312, 'ML-DSA-65': 1952, 'ML-DSA-87': 2592 }[alg]!;
+    return finish({ kty: 'AKP', pub: spki.subarray(spki.length - size).toString('base64url') }, (input) => sign(null, input, privateKey));
   }
   // Composite, -07 form: ML-DSA key || 0x04 || x || y (or the raw EdDSA key); signature ML-DSA || DER ECDSA (or EdDSA).
   const ml = generateKeyPairSync(composite.ml as 'ml-dsa-44');
