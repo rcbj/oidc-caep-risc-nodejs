@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { ASYMMETRIC_JWS_ALGS } from './discovery.ts';
 import { OidcError } from './errors.ts';
 import { send, type TlsOptions } from './http.ts';
+import { verifyJws, type Jwk } from './ssf/jws.ts';
 
 /** `typ` values that are some other token. An ID token must not carry one (RFC 8725). */
 const NOT_ID_TOKEN = new Set([
@@ -15,7 +15,8 @@ export interface IdTokenChecks {
   clientId: string;
   /** The only algorithms to accept. HMAC names are verified with `clientSecret` and nothing else. */
   algorithms: string[];
-  jwks: JWTVerifyGetKey;
+  /** The provider's published keys (its JWKS `keys`). */
+  jwks: readonly Jwk[];
   nonce?: string;
   accessToken?: string;
   code?: string;
@@ -41,7 +42,11 @@ function same(a: string, b: string): boolean {
 }
 
 /** The hash half an `at_hash` or `c_hash` is: base64url of the left half of the digest the `alg` names. */
-export function hashClaim(value: string, alg: string): string {
+export function hashClaim(value: string, alg: string, crv?: string): string {
+  // EdDSA: SHA-512 for Ed25519, SHAKE256 with a 114-octet output for Ed448 (OIDC Core errata 2).
+  if (alg === 'EdDSA' && crv === 'Ed448') {
+    return createHash('shake256', { outputLength: 114 }).update(value).digest().subarray(0, 57).toString('base64url');
+  }
   const name = alg === 'EdDSA' || alg === 'Ed25519' ? 'sha512'
     : alg.includes('384') ? 'sha384'
       : alg.includes('512') ? 'sha512'
@@ -50,14 +55,33 @@ export function hashClaim(value: string, alg: string): string {
   return digest.subarray(0, digest.length / 2).toString('base64url');
 }
 
-function checkHash(claim: unknown, value: string, alg: string, name: string, required = false): void {
+function checkHash(claim: unknown, value: string, alg: string, name: string, required = false, crv?: string): void {
   if (claim === undefined) {
     if (required) throw new OidcError('validation', `the ID token has no ${name}, and this client requires it`);
     return;
   }
-  if (typeof claim !== 'string' || !same(claim, hashClaim(value, alg))) {
+  if (typeof claim !== 'string' || !same(claim, hashClaim(value, alg, crv))) {
     throw new OidcError('validation', `the ID token's ${name} does not match`);
   }
+}
+
+/**
+ * `iss`, `aud`, `exp`, `nbf` and the token's age (RFC 7519 section 4.1, OIDC Core section 3.1.3.7),
+ * with the clock tolerance. `exp` and `iat` are required.
+ */
+function checkRegisteredClaims(payload: Record<string, unknown>, checks: IdTokenChecks): void {
+  const now = Math.floor(Date.now() / 1000);
+  const skew = checks.clockToleranceSec;
+  if (payload.iss !== checks.issuer) throw new OidcError('validation', `the ID token iss is ${String(payload.iss)}, not ${checks.issuer}`);
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!aud.includes(checks.clientId)) throw new OidcError('validation', `the ID token audience is ${aud.map(String).join(', ')}, not ${checks.clientId}`);
+  if (typeof payload.exp !== 'number') throw new OidcError('validation', 'the ID token has no exp');
+  if (payload.exp <= now - skew) throw new OidcError('validation', 'the ID token exp is in the past: it has expired');
+  if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || payload.nbf > now + skew)) {
+    throw new OidcError('validation', 'the ID token nbf is in the future');
+  }
+  if (typeof payload.iat !== 'number') throw new OidcError('validation', 'the ID token has no iat');
+  if (now - payload.iat > checks.maxIdTokenAgeSec + skew) throw new OidcError('validation', `the ID token iat is more than ${checks.maxIdTokenAgeSec} seconds old`);
 }
 
 /**
@@ -67,7 +91,9 @@ function checkHash(claim: unknown, value: string, alg: string, name: string, req
 export async function validateIdToken(token: string, checks: IdTokenChecks): Promise<Record<string, unknown>> {
   let header: Record<string, unknown>;
   try {
-    header = decodeProtectedHeader(token) as Record<string, unknown>;
+    const first = token.split('.')[0] ?? '';
+    header = JSON.parse(Buffer.from(first, 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (!header || typeof header !== 'object' || Array.isArray(header) || token.split('.').length !== 3) throw new Error('not a JWS header');
   } catch (err) {
     throw new OidcError('signature', `the ID token is not a compact JWS: ${(err as Error).message}`, { cause: err });
   }
@@ -81,22 +107,17 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
   }
   const hmac = alg.startsWith('HS');
   if (hmac && !checks.clientSecret) throw new OidcError('config', `${alg} ID tokens need the client secret`);
-  let payload: Record<string, unknown>;
-  try {
-    const verified = await jwtVerify(token, hmac ? new TextEncoder().encode(checks.clientSecret) : checks.jwks, {
-      issuer: checks.issuer,
-      audience: checks.clientId,
-      algorithms: [alg],
-      clockTolerance: checks.clockToleranceSec,
-      maxTokenAge: `${checks.maxIdTokenAgeSec}s`,
-    });
-    payload = verified.payload as Record<string, unknown>;
-  } catch (err) {
-    if (err instanceof OidcError) throw err;
-    const message = (err as Error).message;
-    const signature = /signature/i.test(message);
-    throw new OidcError(signature ? 'signature' : 'validation', `the ID token was refused: ${message}`, { cause: err });
-  }
+  // The signature, with node:crypto (ssf/jws.ts): the algorithm is the one allowed here, the key the
+  // provider's by kid, an HMAC the client secret's.
+  const verified = verifyJws(token, checks.jwks, {
+    algorithms: [alg],
+    ...(hmac ? { secret: checks.clientSecret! } : {}),
+    what: 'the ID token',
+    owner: 'the provider',
+  });
+  const payload = verified.payload;
+  const crv = typeof verified.jwk?.crv === 'string' ? verified.jwk.crv : undefined;
+  checkRegisteredClaims(payload, checks);
   if (typeof payload.sub !== 'string' || !payload.sub) throw new OidcError('validation', 'the ID token has no sub');
   if (typeof payload.iat !== 'number') throw new OidcError('validation', 'the ID token has no iat');
   if (payload.iat > Math.floor(Date.now() / 1000) + checks.clockToleranceSec) {
@@ -118,8 +139,8 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
   if (checks.previousSub !== undefined && payload.sub !== checks.previousSub) {
     throw new OidcError('validation', 'the refreshed ID token is for a different subject');
   }
-  if (checks.accessToken) checkHash(payload.at_hash, checks.accessToken, alg, 'at_hash', checks.requireTypAndAtHash === true);
-  if (checks.code) checkHash(payload.c_hash, checks.code, alg, 'c_hash');
+  if (checks.accessToken) checkHash(payload.at_hash, checks.accessToken, alg, 'at_hash', checks.requireTypAndAtHash === true, crv);
+  if (checks.code) checkHash(payload.c_hash, checks.code, alg, 'c_hash', false, crv);
   if (checks.acrValues && checks.acrValues.length) {
     if (typeof payload.acr !== 'string' || !payload.acr) throw new OidcError('validation', 'acr_values was requested and the ID token has no acr');
     if (!checks.acrValues.includes(payload.acr)) throw new OidcError('validation', `the ID token acr ${payload.acr} is not one of the requested acr_values`);
@@ -133,8 +154,8 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
   return payload;
 }
 
-/** Fetches a JWKS and returns a verifier. Called again when a signature names a key this copy does not hold. */
-export async function fetchJwks(jwksUri: string, tls: TlsOptions): Promise<JWTVerifyGetKey> {
+/** Fetches a JWKS and returns its keys. Called again when a signature names a key this copy does not hold. */
+export async function fetchJwks(jwksUri: string, tls: TlsOptions): Promise<Jwk[]> {
   const answer = await send(jwksUri, { headers: { accept: 'application/json' } }, tls, 'discovery');
   if (answer.status !== 200) throw new OidcError('discovery', `the JWKS at ${jwksUri} answered ${answer.status}`);
   let body: unknown;
@@ -145,7 +166,7 @@ export async function fetchJwks(jwksUri: string, tls: TlsOptions): Promise<JWTVe
   }
   const keys = (body as { keys?: unknown }).keys;
   if (!body || typeof body !== 'object' || !Array.isArray(keys)) throw new OidcError('discovery', `the JWKS at ${jwksUri} has no keys`);
-  return createLocalJWKSet(body as { keys: [] });
+  return (keys as unknown[]).filter((k): k is Jwk => !!k && typeof k === 'object' && typeof (k as Jwk).kty === 'string');
 }
 
 const SYMMETRIC = /^HS(256|384|512)$/;

@@ -1,5 +1,6 @@
 import { OidcError } from './errors.ts';
 import { send, type TlsOptions } from './http.ts';
+import { SUPPORTED_JWS_ALGS } from './ssf/jws.ts';
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -11,10 +12,12 @@ export function trimTrailingSlashes(s: string): string {
   return s.slice(0, end);
 }
 
-/** Asymmetric JWS algorithms this client verifies. HMAC algorithms are accepted only when named explicitly. */
-export const ASYMMETRIC_JWS_ALGS = Object.freeze([
-  'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA', 'Ed25519',
-]);
+/**
+ * Asymmetric JWS algorithms this client verifies (an ID token, a signed UserInfo response, a SET): RSA,
+ * ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and composite ML-DSA, in this
+ * runtime (the post-quantum ones need Node.js 24.7 or later). HMAC algorithms are accepted only when named.
+ */
+export const ASYMMETRIC_JWS_ALGS: readonly string[] = SUPPORTED_JWS_ALGS;
 
 /**
  * The scopes the demo and {@link RelyingParty} ask for unless the configuration names others.
