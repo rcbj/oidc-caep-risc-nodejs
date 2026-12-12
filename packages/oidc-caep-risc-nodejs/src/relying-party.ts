@@ -4,7 +4,6 @@
 // stay in this process, in a per-session cache the application reads a valid access token from.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import type { JWTVerifyGetKey } from 'jose';
 import { applyClientAuth, loadPrivateKey, type SigningKey } from './client-auth.ts';
 import { checkRedirectUri, finishConfig, readConfigFile, type RelyingPartyConfig, type ResolvedConfig } from './config.ts';
 import { discoverProvider, type ProviderMetadata } from './discovery.ts';
@@ -15,6 +14,7 @@ import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
 import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
 import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
+import type { Jwk } from './ssf/jws.ts';
 
 /** An access token is renewed when it has this little time left. */
 const RENEW_BEFORE_MS = 30_000;
@@ -158,11 +158,11 @@ export class RelyingParty {
    * it cancelled, and a cancelled refresh never writes its tokens back.
    */
   readonly #renewing = new Map<string, { promise: Promise<AccessToken>; cancelled: boolean }>();
-  #jwks: JWTVerifyGetKey | undefined;
+  #jwks: Jwk[] | undefined;
   /** Counts JWKS fetches, so a validation that failed knows whether another caller already refetched. */
   #jwksVersion = 0;
   /** The JWKS fetch in flight: every caller that needs the keys meanwhile waits for this one. */
-  #jwksFetch: Promise<JWTVerifyGetKey> | undefined;
+  #jwksFetch: Promise<Jwk[]> | undefined;
   #algorithms: string[];
   readonly #usedCodes = new Map<string, number>();
   #clientCredentials: { scope: string; token: ClientCredentials; until: number } | undefined;
@@ -632,7 +632,7 @@ export class RelyingParty {
   }
 
   /** The provider's keys. One fetch at a time: concurrent callers share the one in flight. */
-  async #keys(force = false): Promise<JWTVerifyGetKey> {
+  async #keys(force = false): Promise<Jwk[]> {
     if (!force && this.#jwks) return this.#jwks;
     this.#jwksFetch ??= fetchJwks(this.metadata.jwks_uri, this.tls()).then((keys) => {
       this.#jwks = keys;

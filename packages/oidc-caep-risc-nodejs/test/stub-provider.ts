@@ -1,7 +1,8 @@
 // A stub OpenID Provider for the relying-party tests: discovery, PAR, the authorization endpoint,
 // the token endpoint (code, refresh and client-credentials grants), UserInfo, and DPoP (RFC 9449)
-// with nonces. It signs ID tokens with node:crypto; the client verifies them with jose. Every switch
-// on the stub is a property a test sets; reset() puts them all back.
+// with nonces. It signs ID tokens with node:crypto (RS256, HS256, or a test's signer); the client
+// verifies them with its own ssf/jws.ts. Every switch on the stub is a property a test sets; reset()
+// puts them all back.
 
 import assert from 'node:assert/strict';
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
@@ -11,7 +12,7 @@ import { calculateJwkThumbprint, decodeProtectedHeader, importJWK, importSPKI, j
 import type { RelyingParty, RelyingPartyConfig } from '../src/index.ts';
 
 export const CLIENT = 'oidc-caep-risc-nodejs-demo';
-export const SECRET = 'test-secret';
+export const SECRET = 'test-secret-of-at-least-sixty-four-octets-for-hs512-0123456789abcd';
 export const SCOPES = 'openid profile email offline_access ssf.read ssf.manage';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -25,16 +26,28 @@ export function atHash(value: string): string {
   return digest.subarray(0, digest.length / 2).toString('base64url');
 }
 
-/** An ID token: RS256 with the provider's key, or HS256 with the client secret. */
-export function idToken(payload: object, options: { corrupt?: boolean; typ?: string | null; alg?: 'RS256' | 'HS256' } = {}): string {
-  const alg = options.alg ?? 'RS256';
+/** A signer a test puts on the stub in place of its RS256 key: any algorithm, with its public JWK. */
+export interface TestSigner {
+  alg: string;
+  jwk: Record<string, unknown> & { kid: string };
+  sign(input: Buffer): Buffer;
+  /** The at_hash for an access token under this algorithm and key. */
+  atHash(value: string): string;
+}
+
+/** An ID token: RS256 with the provider's key, HS256 with the client secret, or a test's signer. */
+export function idToken(payload: object, options: { corrupt?: boolean; typ?: string | null; alg?: 'RS256' | 'HS256'; signer?: TestSigner } = {}): string {
+  const alg = options.signer?.alg ?? options.alg ?? 'RS256';
   const typ = options.typ === undefined ? 'JWT' : options.typ;
-  const header = { alg, ...(alg === 'RS256' ? { kid: 'op' } : {}), ...(typ === null ? {} : { typ }) };
+  const kid = options.signer ? options.signer.jwk.kid : alg === 'RS256' ? 'op' : undefined;
+  const header = { alg, ...(kid ? { kid } : {}), ...(typ === null ? {} : { typ }) };
   const h = Buffer.from(JSON.stringify(header)).toString('base64url');
   const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  let sig = alg === 'HS256'
-    ? createHmac('sha256', SECRET).update(`${h}.${p}`).digest('base64url')
-    : sign('sha256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+  let sig = options.signer
+    ? options.signer.sign(Buffer.from(`${h}.${p}`)).toString('base64url')
+    : alg === 'HS256'
+      ? createHmac('sha256', SECRET).update(`${h}.${p}`).digest('base64url')
+      : sign('sha256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
   if (options.corrupt) sig = `${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`;
   return `${h}.${p}.${sig}`;
 }
@@ -98,6 +111,8 @@ export type Stub = typeof PERSISTENT & {
   challenges: number;
   /** How many times the JWKS was fetched. */
   jwksFetches: number;
+  /** Signs ID tokens in place of the RS256 key, and adds its key to the JWKS. reset() removes it. */
+  signer?: TestSigner;
   reset(): void;
   close(): Promise<void>;
 };
@@ -119,6 +134,7 @@ export async function startProvider(): Promise<Stub> {
     stub.grants = [];
     stub.challenges = 0;
     stub.jwksFetches = 0;
+    delete stub.signer;
   };
   let clientPublic: CryptoKey | undefined;
 
@@ -194,9 +210,9 @@ export async function startProvider(): Promise<Stub> {
       preferred_username: row.sub,
       sid: row.sid,
       ...(row.acr ? { acr: row.acr } : {}),
-      ...(stub.omitAtHash ? {} : { at_hash: stub.badAtHash ? 'aaaa' : atHash(accessToken) }),
+      ...(stub.omitAtHash ? {} : { at_hash: stub.badAtHash ? 'aaaa' : stub.signer ? stub.signer.atHash(accessToken) : atHash(accessToken) }),
     };
-    const token = idToken(payload, { corrupt: stub.corrupt, typ: stub.typ, alg: stub.signAlg });
+    const token = idToken(payload, { corrupt: stub.corrupt, typ: stub.typ, alg: stub.signAlg, ...(stub.signer ? { signer: stub.signer } : {}) });
     refresh.set(refreshToken, row);
     access.set(accessToken, { claims: payload, ...(jkt ? { jkt } : {}) });
     stub.aud = CLIENT;
@@ -255,7 +271,7 @@ export async function startProvider(): Promise<Stub> {
         if (url.pathname === '/.well-known/openid-configuration') return json(200, metadata());
         if (url.pathname === '/jwks') {
           stub.jwksFetches += 1;
-          return json(200, { keys: [jwk] });
+          return json(200, { keys: stub.signer ? [jwk, stub.signer.jwk] : [jwk] });
         }
         if (url.pathname === '/userinfo') {
           const authorization = String(req.headers.authorization ?? '');
@@ -334,7 +350,7 @@ export async function startProvider(): Promise<Stub> {
             // the refresh path does not check acr again.
             const minted = tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);
             const claims = access.get(String(minted.access_token))!.claims;
-            return json(200, { ...minted, id_token: idToken({ ...claims, nonce: undefined }, { typ: stub.typ, alg: stub.signAlg }) });
+            return json(200, { ...minted, id_token: idToken({ ...claims, nonce: undefined }, { typ: stub.typ, alg: stub.signAlg, ...(stub.signer ? { signer: stub.signer } : {}) }) });
           }
           const code = params.get('code') ?? '';
           const row = codes.get(code);
