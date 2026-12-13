@@ -10,7 +10,7 @@ The browser library is [oidc-caep-client](https://github.com/rcbj/oidc-caep-clie
 
 Documentation: <https://rcbj.github.io/oidc-caep-risc-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.8 or later. The package engines field says `>=24.8.0`: 24.8.0 is the oldest Node.js 24 whose node:crypto verifies ML-DSA with a context string and reads SLH-DSA keys, so every algorithm on `ASYMMETRIC_JWS_ALGS` works on every Node the engines allow. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and the `floor` job of `tests.yml` runs the same test stage on `node:24.8.0-alpine`.
+Node.js 24.22.1 or later. The package engines field says `>=24.22.1`: 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497). Node.js 24.8.0 is the oldest Node.js 24 whose node:crypto verifies ML-DSA with a context string and reads SLH-DSA keys, so every algorithm on `ASYMMETRIC_JWS_ALGS` works on every Node the engines allow. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and the `floor` job of `tests.yml` runs the same test stage on `node:24.22.1-alpine`. Do not lower the floor below either.
 
 ## Layout
 

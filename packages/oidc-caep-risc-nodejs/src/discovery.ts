@@ -15,7 +15,7 @@ export function trimTrailingSlashes(s: string): string {
 /**
  * Asymmetric JWS algorithms this client verifies (an ID token, a signed UserInfo response, a SET): RSA,
  * ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and composite ML-DSA (Node.js
- * 24.8 or later, the engines floor). HMAC algorithms are accepted only when named.
+ * 24.8 or later; the engines floor is 24.22.1, the HTTP2Shell fix). HMAC algorithms are accepted only when named.
  */
 export const ASYMMETRIC_JWS_ALGS: readonly string[] = SUPPORTED_JWS_ALGS;
 
