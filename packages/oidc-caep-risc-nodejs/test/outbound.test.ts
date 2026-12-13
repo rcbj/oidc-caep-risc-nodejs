@@ -12,7 +12,7 @@
 // can be run over them (outside CI: the iya-sts image is not public).
 
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
@@ -23,6 +23,9 @@ import {
 import { loadPrivateKey } from '../src/client-auth.ts';
 import { verifyJws, type Jwk } from '../src/ssf/jws.ts';
 import { CLIENT, config, signIn, startProvider, type Stub } from './stub-provider.ts';
+
+/** A 1024-bit RSA key, committed as a fixture: the library must refuse it (and nothing here makes one). */
+const WEAK_RSA_PEM = readFileSync(new URL('./fixtures/weak-rsa-1024.pem', import.meta.url), 'utf8');
 
 const rejectsWith = (code: string, pattern: RegExp) => (err: unknown) =>
   err instanceof OidcError && err.code === code && pattern.test(err.message);
@@ -95,7 +98,7 @@ describe('signing', () => {
     assert.throws(() => JwsSigningKey.load(pem('ec', { namedCurve: 'brainpoolP256r1' })), /brainpoolP256r1/);
     assert.throws(() => JwsSigningKey.load(pem('x25519')), /key agreement/);
     assert.throws(() => JwsSigningKey.load(pem('x448')), /key agreement/);
-    assert.throws(() => JwsSigningKey.load(pem('rsa', { modulusLength: 1024 })), /at least 2048/);
+    assert.throws(() => JwsSigningKey.load(WEAK_RSA_PEM), /at least 2048/);
     assert.throws(() => JwsSigningKey.load(pem('slh-dsa-sha2-128f')), /does not sign with/);
     assert.throws(() => JwsSigningKey.load(pem('ec', { namedCurve: 'P-256' }), { alg: 'ES384' }), /not ES384/);
     assert.throws(() => JwsSigningKey.load(pem('ml-dsa-44'), { alg: 'ML-DSA-65' }), /not ML-DSA-65/);
@@ -198,8 +201,7 @@ describe('DPoP and private_key_jwt against a provider', { concurrency: 1 }, () =
     await assert.rejects(() => RelyingParty.create(config(stub, { ...base, privateKeyAlg: 'ES384' })), rejectsWith('config', /not ES384/));
     stub.tokenAuthAlgs = undefined;
     await RelyingParty.create(config(stub, base));
-    const small = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
-    await assert.rejects(() => RelyingParty.create(config(stub, { ...base, privateKeyPem: small })), rejectsWith('config', /2048/));
+    await assert.rejects(() => RelyingParty.create(config(stub, { ...base, privateKeyPem: WEAK_RSA_PEM })), rejectsWith('config', /2048/));
     // An RSA key chooses PS384 by the alg option (that branch is reachable).
     const rsa = keyFor('PS384');
     stub.clientJwks = [{ ...rsa.key.publicJwk, use: 'sig' }];
@@ -300,8 +302,7 @@ describe('decryption: this client\'s encryption keys', () => {
   }
 
   it('refuses an RSA encryption key under 2048 bits and an AKP key whose pub does not match', () => {
-    const small = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ format: 'jwk' }) as Jwk;
-    assert.throws(() => checkEncryptionKey({ ...small, kid: 'small' }), /2048/);
+    assert.throws(() => checkEncryptionKey({ ...(createPrivateKey(WEAK_RSA_PEM).export({ format: 'jwk' }) as Jwk), kid: 'small' }), /2048/);
     const a = generateEncryptionKey('ML-KEM-768').privateJwk;
     const b = generateEncryptionKey('ML-KEM-768').privateJwk;
     assert.throws(() => checkEncryptionKey({ ...a, pub: b.pub }), /does not match/);

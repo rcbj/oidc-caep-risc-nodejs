@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,9 @@ import {
   resolveConfig, trackedFromLogin, type CachedSession, type TokenStore,
 } from '../src/index.ts';
 import { CLIENT, config, signIn, startProvider, type Stub } from './stub-provider.ts';
+
+/** A 1024-bit RSA key, committed as a fixture: the library must refuse it (and nothing here makes one). */
+const WEAK_RSA_PEM = readFileSync(new URL('./fixtures/weak-rsa-1024.pem', import.meta.url), 'utf8');
 
 const quiet = { info() {}, warn() {}, error() {} };
 
@@ -155,8 +158,7 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: ed448 })), rejectsWith('config', /iya-sts#2708/));
       const x25519 = generateKeyPairSync('x25519').privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
       await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: x25519 })), rejectsWith('config', /key agreement/));
-      const small = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
-      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: small })), rejectsWith('config', /2048/));
+      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: WEAK_RSA_PEM })), rejectsWith('config', /2048/));
     });
   });
 
