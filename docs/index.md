@@ -70,6 +70,8 @@ The configuration is the same shape oidc-caep-client uses, plus the secret:
 
 ## Signature algorithms
 
+### Verified
+
 Every signature this client verifies (an ID token, a signed UserInfo response, a Security Event Token) goes through one verifier, `src/ssf/jws.ts`, with node:crypto. `ASYMMETRIC_JWS_ALGS` is its list of asymmetric algorithms. An ID token or signed UserInfo response is accepted only with an algorithm in `idTokenSigningAlgs` (default `["RS256"]`) or the pinned `idTokenSignedResponseAlg`, and the provider must advertise it; a SET may use any algorithm on `ASYMMETRIC_JWS_ALGS`.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -140,3 +142,18 @@ Every signature this client verifies (an ID token, a signed UserInfo response, a
 | `HS256` | SHA-256 |
 | `HS384` | SHA-384 |
 | `HS512` | SHA-512 |
+
+### Signed by the library
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `private_key_jwt` client assertion (RFC 7523), on every form POST to the provider: the token request (code, refresh, client credentials) and the pushed authorization request (`applyClientAuth` in `src/client-auth.ts`) | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` (Ed25519 only), `Ed25519`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`: what `jose` 6 signs with a PKCS#8 key. Not `ES256K`, Ed448, SLH-DSA, the composites, or HMAC (`client_secret_jwt` is not offered) | `RS256` | RSA of 2048 bits or more (`jose` refuses a smaller key when it signs); EC on the algorithm's curve; Ed25519; ML-DSA of the named size. The key must fit `privateKeyAlg`, which is checked when the relying party is created | `tokenEndpointAuthMethod: "private_key_jwt"`, `privateKey` (PKCS#8 PEM), `privateKeyAlg`. Header `alg`, `typ: JWT`; claims `iss` = `sub` = the client id, `aud` = the issuer, `jti` (random UUID), `iat`, `exp` = `iat` + 60 s. `privateKeyAlg` is not compared with the provider's `token_endpoint_auth_signing_alg_values_supported` |
+| DPoP proofs (RFC 9449) on the token and pushed authorization requests, on resource calls through `fetchResource`, and from `dpopProof()` (`DpopSigner.proof` in `src/dpop.ts`) | `ES256` only (`DPOP_ALG`) | `ES256` | EC P-256: generated in memory when the relying party is created, or the `dpopKey` PEM, which must be P-256 | `dpop` (`auto` uses DPoP when the provider lists `ES256` in `dpop_signing_alg_values_supported`; `always` fails at creation otherwise; `never`), `dpopKey`. Header `typ: dpop+jwt`, `alg`, the public `jwk`; claims `jti`, `htm`, `htu` (no query or fragment), `iat`, `nonce` when the server gave one, `ath` with an access token |
+
+The library sends no request object (JAR): with PAR the authorization parameters are posted as a form, authenticated as above, and nothing else in the request is signed. The embedded PEP's RFC 7523 assertion is signed by the optional `iya-pep` package with `pep.assertionKey` and its own DPoP key, not by this library.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It does not decrypt an encrypted (JWE) ID token or UserInfo response, and does not ask for one: an ID token that is not a three-part compact JWS is refused. Nothing in the token store is encrypted by the library (`MemoryTokenStore` is this process's memory; a custom `TokenStore` is the application's). TLS is Node.js's (`node:tls`), not the library's.
+
+**Other cryptography:** PKCE `S256` (RFC 7636, `codeChallengeS256` in `src/pkce.ts`); `state`, `nonce` and the code verifier, 32 random bytes each from `node:crypto` `randomBytes`; `state` and `nonce` compared in constant time; DPoP `ath` and `dpop_jkt` (the RFC 7638 SHA-256 JWK thumbprint); `at_hash`/`c_hash` per the table above (`CLAIM_HASH` in `src/id-token.ts`).

@@ -50,6 +50,8 @@ Node.js 24.22.1 or later (`engines: >=24.22.1`, the release that fixes HTTP2Shel
 
 ## Signature algorithms
 
+### Verified
+
 Every signature this client verifies (an ID token, a signed UserInfo response, a Security Event Token) goes through one verifier, `src/ssf/jws.ts`, with node:crypto. `ASYMMETRIC_JWS_ALGS` is its list of asymmetric algorithms. An ID token or signed UserInfo response is accepted only with an algorithm in `idTokenSigningAlgs` (default `["RS256"]`) or the pinned `idTokenSignedResponseAlg`, and the provider must advertise it; a SET may use any algorithm on `ASYMMETRIC_JWS_ALGS`.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -121,6 +123,21 @@ Every signature this client verifies (an ID token, a signed UserInfo response, a
 | `HS384` | SHA-384 |
 | `HS512` | SHA-512 |
 
+### Signed by the library
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `private_key_jwt` client assertion (RFC 7523), on every form POST to the provider: the token request (code, refresh, client credentials) and the pushed authorization request (`applyClientAuth` in `src/client-auth.ts`) | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` (Ed25519 only), `Ed25519`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`: what `jose` 6 signs with a PKCS#8 key. Not `ES256K`, Ed448, SLH-DSA, the composites, or HMAC (`client_secret_jwt` is not offered) | `RS256` | RSA of 2048 bits or more (`jose` refuses a smaller key when it signs); EC on the algorithm's curve; Ed25519; ML-DSA of the named size. The key must fit `privateKeyAlg`, which is checked when the relying party is created | `tokenEndpointAuthMethod: "private_key_jwt"`, `privateKey` (PKCS#8 PEM), `privateKeyAlg`. Header `alg`, `typ: JWT`; claims `iss` = `sub` = the client id, `aud` = the issuer, `jti` (random UUID), `iat`, `exp` = `iat` + 60 s. `privateKeyAlg` is not compared with the provider's `token_endpoint_auth_signing_alg_values_supported` |
+| DPoP proofs (RFC 9449) on the token and pushed authorization requests, on resource calls through `fetchResource`, and from `dpopProof()` (`DpopSigner.proof` in `src/dpop.ts`) | `ES256` only (`DPOP_ALG`) | `ES256` | EC P-256: generated in memory when the relying party is created, or the `dpopKey` PEM, which must be P-256 | `dpop` (`auto` uses DPoP when the provider lists `ES256` in `dpop_signing_alg_values_supported`; `always` fails at creation otherwise; `never`), `dpopKey`. Header `typ: dpop+jwt`, `alg`, the public `jwk`; claims `jti`, `htm`, `htu` (no query or fragment), `iat`, `nonce` when the server gave one, `ath` with an access token |
+
+The library sends no request object (JAR): with PAR the authorization parameters are posted as a form, authenticated as above, and nothing else in the request is signed. The embedded PEP's RFC 7523 assertion is signed by the optional `iya-pep` package with `pep.assertionKey` and its own DPoP key, not by this library.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It does not decrypt an encrypted (JWE) ID token or UserInfo response, and does not ask for one: an ID token that is not a three-part compact JWS is refused. Nothing in the token store is encrypted by the library (`MemoryTokenStore` is this process's memory; a custom `TokenStore` is the application's). TLS is Node.js's (`node:tls`), not the library's.
+
+**Other cryptography:** PKCE `S256` (RFC 7636, `codeChallengeS256` in `src/pkce.ts`); `state`, `nonce` and the code verifier, 32 random bytes each from `node:crypto` `randomBytes`; `state` and `nonce` compared in constant time; DPoP `ath` and `dpop_jkt` (the RFC 7638 SHA-256 JWK thumbprint); `at_hash`/`c_hash` per the table above (`CLAIM_HASH` in `src/id-token.ts`).
+
 ## The iya-sts trust chain (`tlsCa`)
 
 `tlsCa` in `demo/oidc.json` names the iya-sts TLS listener CA trust chain the library trusts. The default is `generated/idp-ca.pem`, relative to `demo/`. The value may also be `file:<path>`, `env:<NAME>`, or the PEM itself. The library trusts every certificate in it, in addition to Node's own store.
@@ -145,7 +162,7 @@ The relying party is the confidential OAuth client `oidc-caep-risc-nodejs-demo` 
 |---|---|---|---|---|---|---|
 | Client ID | a name, not a secret | the install script registers it (`applications/create`) | `clientId` in `demo/oidc.json` | naming the client at the authorization and token endpoints | the registration | — |
 | Client secret | a random string, sent as `client_secret_basic` (default) or `client_secret_post` (`tokenEndpointAuthMethod`) | the install script, on the run that creates the application | `clientSecret: "file:generated/client-secret"`, i.e. `demo/generated/client-secret`, 0600 (also accepted: `env:NAME`, or the value itself) | authenticating the client at the token endpoint: the code exchange, refresh, and the client-credentials grant below | sent once, as `oauthClientSecret` in the create call | the script never rotates it: a re-run keeps the file, and refuses when the application exists but the file is gone. Set a new secret on the application in iya-sts, put it in the file, restart the demo |
-| `private_key_jwt` key (optional) | a private key in PEM; the assertion is signed with `privateKeyAlg` (default `RS256`), `iss` = `sub` = the client ID, `aud` = the endpoint, a fresh `jti`, 60 s lifetime | you | `privateKey` (inline PEM, `file:`, `env:`, or a path), with `tokenEndpointAuthMethod: "private_key_jwt"` | client authentication instead of the secret | not by the install script: register the public key on the application yourself | make a new key, register its public half, replace the file, restart |
+| `private_key_jwt` key (optional) | a private key in PEM; the assertion is signed with `privateKeyAlg` (default `RS256`), `iss` = `sub` = the client ID, `aud` = the issuer (its sole audience), a fresh `jti`, 60 s lifetime | you | `privateKey` (inline PEM, `file:`, `env:`, or a path), with `tokenEndpointAuthMethod: "private_key_jwt"` | client authentication instead of the secret | not by the install script: register the public key on the application yourself | make a new key, register its public half, replace the file, restart |
 | DPoP key | ES256 (P-256) | generated in memory when the relying party is created, or yours in `dpopKey` (inline PEM, `file:`, `env:`, or a path) | memory only, or wherever `dpopKey` points (shared by several processes) | binding every token the client gets (RFC 9449): proofs on PAR and token requests, `dpop_jkt` on the authorization request, and `Authorization: DPoP` with a proof on UserInfo and transmitter calls. `dpop`: `auto` (when the provider lists ES256), `always`, `never` | its public key travels in each proof; the token is bound to its thumbprint | the generated key is new at every start; for `dpopKey`, replace the key and restart. Tokens bound to the old key are no longer usable |
 | The Shared Signals token | an access token from the client-credentials grant, scope `ssf.manage`, DPoP-bound when DPoP is on | iya-sts, to the client authenticated as above | memory only | every call `SignalsReceiver` makes when built with `relyingParty`: discovery, the stream, polls, verification, Add and Remove Subject | the install script registers the `client_credentials` grant and gives the application the `SSF_READ` and `SSF_MANAGE` roles that authorize `ssf.read` and `ssf.manage` | asked for again when it expires |
 | The test user's password | a password | `OIDC_DEMO_USER_PASSWORD` when set, else generated by iya-sts (`credential: "generate"`) | `demo/generated/<user>.password` (default `oidc-demo-user.password`), 0600; only its path is printed | signing the test user in to try the demo | set at `users/create` (or `users/set-password` when the user exists and `OIDC_DEMO_USER_PASSWORD` is set) | set `OIDC_DEMO_USER_PASSWORD` and re-run the script, or change it in iya-sts |
