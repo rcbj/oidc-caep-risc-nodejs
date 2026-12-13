@@ -7,9 +7,11 @@
  * - `protocol`: the provider answered an OAuth error, or not with the document this client asked for.
  * - `validation`: a token or callback verified but a check on its content failed (audience, nonce, hash, time).
  * - `signature`: a token's signature does not verify, or uses an algorithm this client refuses.
+ * - `decryption`: an encrypted (JWE) token could not be decrypted, or uses an algorithm this client refuses.
+ *   Every failure to decrypt carries the one message `the JWE could not be decrypted`.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
  */
-export type OidcErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'ssf';
+export type OidcErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'decryption' | 'ssf';
 
 /** Every failure this module reports is one of these. */
 export class OidcError extends Error {

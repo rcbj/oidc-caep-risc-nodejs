@@ -1,22 +1,34 @@
 import { randomUUID } from 'node:crypto';
-import { SignJWT, importPKCS8, type CryptoKey, type KeyObject } from 'jose';
 import type { ResolvedConfig } from './config.ts';
 import { OidcError } from './errors.ts';
+import { JwsSigningKey, chooseAlgorithm } from './signing-key.ts';
 
 /** application/x-www-form-urlencoded, which is how a Basic client id and secret are encoded (RFC 6749). */
 function formEncode(value: string): string {
   return encodeURIComponent(value).replace(/%20/g, '+');
 }
 
-export type SigningKey = CryptoKey | KeyObject;
+export type SigningKey = JwsSigningKey;
 
-/** Loads a PKCS#8 PEM for `private_key_jwt`. A key that does not match `alg` fails here, at startup. */
-export async function loadPrivateKey(pem: string, alg: string): Promise<SigningKey> {
+/**
+ * Loads the `private_key_jwt` key (a PEM, or a private JWK as JSON) and fixes its algorithm: `alg`
+ * when given, else the key's. A key that does not fit `alg`, an RSA key under 2048 bits, an EC key on
+ * a curve other than P-256/P-384/P-521/secp256k1, or an X25519/X448 key fails here, at startup. When
+ * the provider lists `token_endpoint_auth_signing_alg_values_supported`, the algorithm must be on it.
+ */
+export function loadPrivateKey(material: string, alg?: string, advertised?: readonly string[]): SigningKey {
+  let key: JwsSigningKey;
   try {
-    return await importPKCS8(pem, alg);
+    key = JwsSigningKey.fromText(material, alg ? { alg } : {});
   } catch (err) {
-    throw new OidcError('config', `the private key could not be read as ${alg}: ${(err as Error).message}`, { cause: err });
+    throw new OidcError('config', `the private_key_jwt key could not be used${alg ? ` for ${alg}` : ''}: ${(err as Error).message}`, { cause: err });
   }
+  try {
+    chooseAlgorithm(key, key.alg, advertised, 'private_key_jwt');
+  } catch (err) {
+    throw new OidcError('discovery', (err as Error).message, { cause: err });
+  }
+  return key;
 }
 
 /**
@@ -39,15 +51,10 @@ export async function applyClientAuth(config: ResolvedConfig, key: SigningKey | 
   const now = Math.floor(Date.now() / 1000);
   let assertion: string;
   try {
-    assertion = await new SignJWT({})
-      .setProtectedHeader({ alg: config.privateKeyAlg, typ: 'JWT' })
-      .setIssuer(config.clientId)
-      .setSubject(config.clientId)
-      .setAudience(audience)
-      .setJti(randomUUID())
-      .setIssuedAt(now)
-      .setExpirationTime(now + 60)
-      .sign(key);
+    assertion = key.sign(
+      { typ: 'JWT', ...(key.publicJwk.kid ? { kid: key.publicJwk.kid } : {}) },
+      { iss: config.clientId, sub: config.clientId, aud: audience, jti: randomUUID(), iat: now, exp: now + 60 },
+    );
   } catch (err) {
     throw new OidcError('protocol', `the client assertion could not be signed: ${(err as Error).message}`, { cause: err });
   }

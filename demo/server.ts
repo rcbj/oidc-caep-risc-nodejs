@@ -373,6 +373,7 @@ const REFUSAL_LABELS: Record<string, string> = {
   protocol: 'The identity provider refused the sign-in, or did not answer as expected.',
   validation: 'The sign-in response did not pass this application\'s checks.',
   signature: 'A token from the identity provider did not have a valid signature.',
+  decryption: 'An encrypted token from the identity provider could not be decrypted.',
   ssf: 'The Shared Signals transmitter could not be reached.',
 };
 const signInRefusal = (err: unknown) =>

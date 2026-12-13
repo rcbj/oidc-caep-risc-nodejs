@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { DEFAULT_SCOPES, issuerFromMetadataUrl, trimTrailingSlashes, validateProviderMetadata, type ProviderMetadata } from './discovery.ts';
 import { OidcError } from './errors.ts';
+import type { EncJwk } from './jwe.ts';
 
 /** How this client authenticates to the token endpoint. `none` is a public client, and this library refuses it. */
 export type TokenEndpointAuthMethod = 'client_secret_basic' | 'client_secret_post' | 'private_key_jwt';
@@ -24,9 +25,17 @@ export interface OidcConfigFile {
    * Required for `client_secret_basic` and `client_secret_post`.
    */
   clientSecret?: string;
-  /** PEM PKCS#8 private key, a path, `file:` or `env:`. Required for `private_key_jwt`. */
+  /**
+   * The `private_key_jwt` key: a PEM private key (PKCS#8, or SEC1 / PKCS#1) or a private JWK as JSON
+   * (AKP with `priv` for ML-DSA, SLH-DSA and the composites), inline, a path, `file:` or `env:`.
+   * Required for `private_key_jwt`.
+   */
   privateKey?: string;
-  /** Algorithm the private key signs the client assertion with. Default `RS256`. */
+  /**
+   * The algorithm the client assertion is signed with. Default: the key's (RS256 for an RSA key;
+   * ES256/ES384/ES512/ES256K by the EC curve; EdDSA; the AKP key's alg). It must fit the key, and the
+   * provider must list it in `token_endpoint_auth_signing_alg_values_supported` when it publishes one.
+   */
   privateKeyAlg?: string;
   tokenEndpointAuthMethod?: string;
   redirectUri?: string;
@@ -54,15 +63,31 @@ export interface OidcConfigFile {
    */
   par?: 'auto' | 'always' | 'never';
   /**
-   * DPoP (RFC 9449). Default `auto`: used when the provider advertises ES256 in
-   * `dpop_signing_alg_values_supported`. `always` fails at creation when it does not. `never` sends no proofs.
+   * DPoP (RFC 9449). Default `auto`: used when the provider advertises the DPoP algorithm (`dpopAlg`,
+   * or the key's) in `dpop_signing_alg_values_supported`. `always` fails at creation when it does not.
+   * `never` sends no proofs.
    */
   dpop?: 'auto' | 'always' | 'never';
   /**
-   * The DPoP private key: a P-256 PEM, a path, `file:` or `env:`. Default: a key generated when the
-   * relying party is created, held in memory only. Name one when several processes share sign-ins.
+   * The DPoP private key: a PEM or a private JWK as JSON, inline, a path, `file:` or `env:`. Any key
+   * the library signs with (EC, RSA, Ed25519, ML-DSA, SLH-DSA, composite); Ed448 is refused until
+   * rcbj/iya-sts#2708. Default: a key for `dpopAlg` generated when the relying party is created, held
+   * in memory only. Name one when several processes share sign-ins.
    */
   dpopKey?: string;
+  /**
+   * The DPoP proof algorithm. Default: the key's, or ES256 for a generated key. With no `dpopKey`, a
+   * key for this algorithm is generated (`ML-DSA-65`, `ML-DSA-44-ES256`, ...).
+   */
+  dpopAlg?: string;
+  /**
+   * This client's private encryption keys, for ID Tokens and UserInfo responses the provider encrypts
+   * (JWE): a JWK Set or an array of private JWKs as JSON, inline, a path, `file:` or `env:`. Register
+   * their public halves (`RelyingParty.encryptionJwks`) with the provider.
+   */
+  encryptionKeys?: string;
+  /** Accept A128CBC-HS256, A192CBC-HS384 and A256CBC-HS512 JWE content encryption. Default false (GCM only). */
+  allowCbcJwe?: boolean;
   /** `acr_values` for every authorization request: a space-separated string or an array. The ID token's `acr` must be one of them. */
   acrValues?: string | string[];
   /** Seconds of clock skew allowed on `exp`, `iat` and `auth_time`. Default 30. */
@@ -98,8 +123,10 @@ export interface ResolvedConfig {
   metadata?: ProviderMetadata;
   clientId: string;
   clientSecret?: string;
+  /** The private_key_jwt key: PEM, or a private JWK as JSON. */
   privateKeyPem?: string;
-  privateKeyAlg: string;
+  /** The client assertion algorithm. Absent: the key's. */
+  privateKeyAlg?: string;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
   redirectUri: string;
   postLogoutRedirectUri?: string;
@@ -109,8 +136,14 @@ export interface ResolvedConfig {
   requireIdTokenTypAndAtHash: boolean;
   par: 'auto' | 'always' | 'never';
   dpop: 'auto' | 'always' | 'never';
-  /** PEM P-256 private key for DPoP. Absent: one is generated when the relying party is created. */
+  /** The DPoP private key: PEM, or a private JWK as JSON. Absent: one is generated when the relying party is created. */
   dpopKeyPem?: string;
+  /** The DPoP algorithm. Absent: the key's, or ES256. */
+  dpopAlg?: string;
+  /** Private encryption JWKs for JWE ID Tokens and UserInfo. */
+  encryptionKeys?: EncJwk[];
+  /** Accept CBC-HMAC JWE content encryption. */
+  allowCbcJwe?: boolean;
   /** Space-separated `acr_values` sent on every authorization request. */
   acrValues?: string;
   clockToleranceSec: number;
@@ -125,7 +158,7 @@ export interface ResolvedConfig {
 }
 
 /** The members of {@link ResolvedConfig} that have a default. */
-type Defaulted = 'privateKeyAlg' | 'idTokenSigningAlgs' | 'requireIdTokenTypAndAtHash' | 'par' | 'dpop'
+type Defaulted = 'idTokenSigningAlgs' | 'requireIdTokenTypAndAtHash' | 'par' | 'dpop'
   | 'clockToleranceSec' | 'maxIdTokenAgeSec' | 'allowInsecure';
 
 /**
@@ -164,8 +197,9 @@ function secretValue(raw: string, baseDir: string, what: string): string {
   return raw;
 }
 
-/** A PEM, `env:`, `file:`, or a filesystem path. */
+/** A PEM, a JWK as JSON, `env:`, `file:`, or a filesystem path. */
 function keyValue(raw: string, baseDir: string, what: string): string {
+  if (/^\s*[[{]/.test(raw)) return raw.trim();
   if (raw.startsWith('env:') || raw.startsWith('file:') || raw.includes('-----BEGIN')) return secretValue(raw, baseDir, what);
   return readPath(raw, baseDir, what);
 }
@@ -238,6 +272,21 @@ function algorithms(value: unknown): string[] {
   return list;
 }
 
+/** A JWK Set or an array of JWKs, as JSON. */
+export function parseEncryptionKeys(text: string): EncJwk[] {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch (err) {
+    throw new OidcError('config', `encryptionKeys is not JSON: ${(err as Error).message}`, { cause: err });
+  }
+  const keys = Array.isArray(doc) ? doc : doc && typeof doc === 'object' && Array.isArray((doc as { keys?: unknown }).keys) ? (doc as { keys: unknown[] }).keys : undefined;
+  if (!keys || !keys.length || keys.some((k) => !k || typeof k !== 'object' || Array.isArray(k))) {
+    throw new OidcError('config', 'encryptionKeys must be a JWK Set or a non-empty array of private JWKs');
+  }
+  return keys as EncJwk[];
+}
+
 function acrList(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   const list = Array.isArray(value) ? value.map((v) => String(v).trim()) : String(value).trim().split(/\s+/);
@@ -263,11 +312,14 @@ export function finishConfig(config: RelyingPartyConfig): ResolvedConfig {
   if (config.ssf && Object.hasOwn(config.ssf, 'addSubjects') && typeof config.ssf.addSubjects !== 'boolean') {
     throw new OidcError('config', 'ssf.addSubjects must be true or false');
   }
+  if (config.allowCbcJwe !== undefined && typeof config.allowCbcJwe !== 'boolean') throw new OidcError('config', 'allowCbcJwe must be true or false');
+  if (config.encryptionKeys !== undefined && (!Array.isArray(config.encryptionKeys) || !config.encryptionKeys.length)) {
+    throw new OidcError('config', 'encryptionKeys must be a non-empty array of private JWKs');
+  }
   const acrValues = acrList(config.acrValues);
   const { acrValues: _acr, ...rest } = config;
   return {
     ...rest,
-    privateKeyAlg: config.privateKeyAlg ?? 'RS256',
     redirectUri: checkRedirectUri(config.redirectUri, 'redirectUri'),
     ...(config.postLogoutRedirectUri ? { postLogoutRedirectUri: checkRedirectUri(config.postLogoutRedirectUri, 'postLogoutRedirectUri') } : {}),
     idTokenSigningAlgs: algorithms(config.idTokenSigningAlgs),
@@ -340,6 +392,10 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
   const tlsCa = readTrust(doc.tlsCa, baseDir);
   let dpopKeyPem: string | undefined;
   if (doc.dpopKey) dpopKeyPem = keyValue(doc.dpopKey, baseDir, 'the DPoP key');
+  let encryptionKeys: EncJwk[] | undefined;
+  if (doc.encryptionKeys) {
+    encryptionKeys = parseEncryptionKeys(keyValue(doc.encryptionKeys.trim(), baseDir, 'the encryption keys'));
+  }
 
   if (doc.ssf && Object.hasOwn(doc.ssf, 'addSubjects') && typeof doc.ssf.addSubjects !== 'boolean') {
     throw new OidcError('config', 'ssf.addSubjects must be true or false');
@@ -382,6 +438,9 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
     ...(doc.par !== undefined ? { par: doc.par } : {}),
     ...(doc.dpop !== undefined ? { dpop: doc.dpop } : {}),
     ...(dpopKeyPem ? { dpopKeyPem } : {}),
+    ...(doc.dpopAlg ? { dpopAlg: doc.dpopAlg } : {}),
+    ...(encryptionKeys ? { encryptionKeys } : {}),
+    ...(doc.allowCbcJwe !== undefined ? { allowCbcJwe: doc.allowCbcJwe } : {}),
     ...(acrValues ? { acrValues } : {}),
     ...(doc.clockToleranceSec !== undefined ? { clockToleranceSec: doc.clockToleranceSec } : {}),
     ...(doc.maxIdTokenAgeSec !== undefined ? { maxIdTokenAgeSec: doc.maxIdTokenAgeSec } : {}),
