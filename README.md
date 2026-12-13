@@ -46,7 +46,7 @@ npm test
 npm run build
 ```
 
-Node.js 24.8 or later (`engines: >=24.8.0`; see [Signature algorithms](#signature-algorithms)). The tests run the TypeScript sources as they are, against a stub provider. `npm run build` compiles the library to `dist/`. The unit suite in a container is `docker build --target test .`. That target is not the default image, so `docker build .` still produces the demo.
+Node.js 24.22.1 or later (`engines: >=24.22.1`, the release that fixes HTTP2Shell, CVE-2026-111497; see [Signature algorithms](#signature-algorithms)). The tests run the TypeScript sources as they are, against a stub provider. `npm run build` compiles the library to `dist/`. The unit suite in a container is `docker build --target test .`. That target is not the default image, so `docker build .` still produces the demo.
 
 ## Signature algorithms
 
@@ -86,7 +86,7 @@ Every signature this client verifies (an ID token, a signed UserInfo response, a
 - **Keys** are chosen by `kid` from the published JWKS, never from the token, and must fit the algorithm: an EC key on the algorithm's curve, an `OKP` key whose `crv` the algorithm uses, an `AKP` key whose `alg` is the algorithm. An RSA key under 2048 bits is refused.
 - **Refused:** `none`, always; `HS256`, `HS384`, `HS512` on a SET (a transmitter signs with its private key), and on an ID token unless named. A header with `crit` is refused.
 - **HMAC client secret:** at least as long as the hash: 32 octets for `HS256`, 48 for `HS384`, 64 for `HS512` (RFC 7518 section 3.2). A client registered with a shorter secret needs a new one.
-- **Runtime:** node:crypto alone, with the OpenSSL 3.5 Node.js bundles; `jose` is used only to sign (client assertions and DPoP proofs), never to verify. Node.js 24.8.0 or later (`engines: >=24.8.0`): it is the oldest Node.js 24 that verifies ML-DSA with a context string and reads SLH-DSA keys. CI runs the suite on 24.8.0 as well as on the Node 26.13.1 image.
+- **Runtime:** node:crypto alone, with the OpenSSL 3.5 Node.js bundles; `jose` is used only to sign (client assertions and DPoP proofs), never to verify. Node.js 24.22.1 or later (`engines: >=24.22.1`), the release that fixes HTTP2Shell (CVE-2026-111497); Node.js 24.8.0 is the oldest Node.js 24 that verifies ML-DSA with a context string and reads SLH-DSA keys. CI runs the suite on 24.22.1 as well as on the Node 26.13.1 image.
 - **Interop:** `test/sig-interop.test.ts` runs every algorithm against vectors produced by iya-sts's own signer (`packages/oidc-caep-risc-nodejs/test/fixtures/sig-interop`), through the verifier and through the receiver's poll, and fails if an algorithm on the list has no passing vector. `test/id-token-algorithms.test.ts` signs in once per algorithm on `ASYMMETRIC_JWS_ALGS`, `at_hash` included.
 
 `at_hash` and `c_hash` are the left half of the hash below, base64url (`CLAIM_HASH` in `src/id-token.ts`, the hashes iya-sts uses; no standard defines them for the post-quantum and composite algorithms, so it is an explicit table, never digits read from the name):
