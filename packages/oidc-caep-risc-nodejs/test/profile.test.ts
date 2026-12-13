@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,9 @@ import {
   resolveConfig, trackedFromLogin, type CachedSession, type TokenStore,
 } from '../src/index.ts';
 import { CLIENT, config, signIn, startProvider, type Stub } from './stub-provider.ts';
+
+/** A 1024-bit RSA key, committed as a fixture: the library must refuse it (and nothing here makes one). */
+const WEAK_RSA_PEM = readFileSync(new URL('./fixtures/weak-rsa-1024.pem', import.meta.url), 'utf8');
 
 const quiet = { info() {}, warn() {}, error() {} };
 
@@ -127,7 +130,7 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       assert.equal((await signIn(await RelyingParty.create(config(stub)))).login.tokenType, 'dpop');
     });
 
-    it('takes the DPoP key from dpopKey, and refuses one that is not P-256', async () => {
+    it('takes the DPoP key from dpopKey, any kind the library signs with, and refuses Ed448 and key-agreement keys', async () => {
       stub.dpop = true;
       const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const pem = ec.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
@@ -146,8 +149,16 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       const file = { metadataUrl: 'https://localhost:8081/.well-known/openid-configuration', client_id: CLIENT, clientSecret: 's', redirectUri: 'http://localhost:3000/callback' };
       assert.equal(resolveConfig({ ...file, dpopKey: 'file:dpop.pem' }, dir).dpopKeyPem, pem.trim());
       assert.equal(resolveConfig({ ...file, dpop: 'never' }, dir).dpop, 'never');
+      // An RSA key signs RS256 proofs, which the stub advertises; PS256 it does not.
       const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
-      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: rsa })), rejectsWith('config', /P-256/));
+      const rsaRp = await RelyingParty.create(config(stub, { dpopKeyPem: rsa }));
+      assert.ok(rsaRp.usesDpop);
+      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: rsa, dpopAlg: 'PS256', dpop: 'always' })), rejectsWith('discovery', /PS256/));
+      const ed448 = generateKeyPairSync('ed448').privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: ed448 })), rejectsWith('config', /iya-sts#2708/));
+      const x25519 = generateKeyPairSync('x25519').privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: x25519 })), rejectsWith('config', /key agreement/));
+      await assert.rejects(() => RelyingParty.create(config(stub, { dpopKeyPem: WEAK_RSA_PEM })), rejectsWith('config', /2048/));
     });
   });
 
@@ -274,7 +285,8 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       assert.equal(rp.config.maxIdTokenAgeSec, 600);
       assert.deepEqual(rp.config.idTokenSigningAlgs, ['RS256']);
       assert.equal(rp.config.requireIdTokenTypAndAtHash, true);
-      assert.equal(rp.config.privateKeyAlg, 'RS256');
+      // No default: the client assertion takes the key's algorithm.
+      assert.equal(rp.config.privateKeyAlg, undefined);
       await assert.rejects(() => RelyingParty.create(config(stub, { clockToleranceSec: -1 })), rejectsWith('config', /clockToleranceSec/));
       await assert.rejects(() => RelyingParty.create(config(stub, { par: 'maybe' as 'auto' })), rejectsWith('config', /par must be/));
     });

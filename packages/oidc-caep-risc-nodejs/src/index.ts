@@ -17,9 +17,16 @@ export type {
   AccessToken, AuthorizeOptions, AuthorizeRequest, ClientCredentials, CompleteOptions, OidcLogin, RefreshOptions,
   RelyingPartyOptions, ResourceRequest, Transaction,
 } from './relying-party.ts';
-export { DEFAULT_ID_TOKEN_SIGNING_ALGS, checkRedirectUri, finishConfig, readConfigFile, resolveConfig } from './config.ts';
+export { DEFAULT_ID_TOKEN_SIGNING_ALGS, checkRedirectUri, finishConfig, parseEncryptionKeys, readConfigFile, resolveConfig } from './config.ts';
 export type { OidcConfigFile, RelyingPartyConfig, ResolvedConfig, TokenEndpointAuthMethod } from './config.ts';
-export { DPOP_ALG, DpopSigner, athOf, htuOf } from './dpop.ts';
+export { DPOP_ALG, DPOP_SIGNING_ALGS, DpopSigner, athOf, htuOf } from './dpop.ts';
+export { JwsSigningKey, PQ_SIGNING_ALGS, SIGNING_ALGS, chooseAlgorithm, jwkThumbprint } from './signing-key.ts';
+export type { Jwk } from './signing-key.ts';
+export {
+  GCM_JWE_ENCS, JWE_DECRYPT_FAILED, PQ_JWE_ALGS, SUPPORTED_JWE_ALGS, SUPPORTED_JWE_ENCS,
+  checkEncryptionKey, decryptCompactJwe, generateEncryptionKey, isCompactJwe, publicEncryptionJwk,
+} from './jwe.ts';
+export type { DecryptOptions, DecryptedJwe, EncJwk, EncryptionKeyPair } from './jwe.ts';
 export { MemoryTokenStore } from './token-store.ts';
 export type { CachedSession, TokenStore } from './token-store.ts';
 export type { HttpAnswer, TlsOptions } from './http.ts';

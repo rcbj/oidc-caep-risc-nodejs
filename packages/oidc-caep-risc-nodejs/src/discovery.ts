@@ -53,6 +53,13 @@ export interface ProviderMetadata {
   require_pushed_authorization_requests?: boolean;
   /** RFC 9449: the DPoP proof algorithms the provider accepts. */
   dpop_signing_alg_values_supported?: string[];
+  /** The client assertion algorithms the token endpoint accepts. */
+  token_endpoint_auth_signing_alg_values_supported?: string[];
+  /** JWE algorithms the provider can encrypt ID Tokens and UserInfo with (OpenID Connect Discovery). */
+  id_token_encryption_alg_values_supported?: string[];
+  id_token_encryption_enc_values_supported?: string[];
+  userinfo_encryption_alg_values_supported?: string[];
+  userinfo_encryption_enc_values_supported?: string[];
 }
 
 /** The issuer a discovery URL was built from: the URL with `/.well-known/openid-configuration` removed. */
@@ -105,7 +112,9 @@ export function validateProviderMetadata(raw: unknown, expectedIssuer?: string):
   for (const key of ['userinfo_endpoint', 'end_session_endpoint', 'pushed_authorization_request_endpoint', 'revocation_endpoint'] as const) {
     if (doc[key] !== undefined) metadata[key] = mustBeUrl(doc[key], key);
   }
-  for (const key of ['token_endpoint_auth_methods_supported', 'code_challenge_methods_supported', 'scopes_supported', 'grant_types_supported', 'dpop_signing_alg_values_supported'] as const) {
+  for (const key of ['token_endpoint_auth_methods_supported', 'code_challenge_methods_supported', 'scopes_supported', 'grant_types_supported', 'dpop_signing_alg_values_supported',
+    'token_endpoint_auth_signing_alg_values_supported', 'id_token_encryption_alg_values_supported', 'id_token_encryption_enc_values_supported',
+    'userinfo_encryption_alg_values_supported', 'userinfo_encryption_enc_values_supported'] as const) {
     if (doc[key] !== undefined) {
       if (!Array.isArray(doc[key])) throw new OidcError('discovery', `${key} must be an array`);
       metadata[key] = (doc[key] as unknown[]).map(String);
