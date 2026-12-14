@@ -1,6 +1,6 @@
 # oidc-caep-risc-nodejs
 
-A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`jose`](https://github.com/panva/jose), and, only to enable the embedded PEP, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit: `npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`. iya-pep is also on npm as `iya-pep`, but this library still names that commit. A process with no `pep` section does not load it; a `pep` section without it is refused at `RelyingParty.create`. `decide` and `decideSession` answer with the package's `Decision` instance; its type is exported as `Decision`, the package's members written out so the declarations do not need the package. Everything else is `node:crypto`, `node:http` and `node:https`.
+A **confidential OpenID Connect client** for server-side Node.js applications: Authorization Code (OpenID Connect Core section 3.1) with PKCE (RFC 7636), client authentication at the token endpoint, and a CAEP and RISC receiver on one Shared Signals poll stream (RFC 8936). Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node.js 24.22.1+, the engines floor). Runtime dependencies: none but Node.js itself (every signature, signing key and decryption is node:crypto) and, only to enable the embedded PEP, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit: `npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`. iya-pep is also on npm as `iya-pep`, but this library still names that commit. A process with no `pep` section does not load it; a `pep` section without it is refused at `RelyingParty.create`. `decide` and `decideSession` answer with the package's `Decision` instance; its type is exported as `Decision`, the package's members written out so the declarations do not need the package. Everything else is `node:crypto`, `node:http` and `node:https`.
 
 The client is confidential. `token_endpoint_auth_method` of `none` is refused. A public client belongs in [oidc-caep-client](https://github.com/rcbj/oidc-caep-client), which is a browser application. The discovery URL and the default scopes here are the same ones that project uses.
 
@@ -42,7 +42,7 @@ const token = await rp.accessToken(mySessionId);   // { accessToken, tokenType: 
 From JavaScript it is the same without the types:
 
 ```js
-const { RelyingParty } = await import('oidc-caep-risc-nodejs');   // or require('oidc-caep-risc-nodejs') on Node 22.12+
+const { RelyingParty } = await import('oidc-caep-risc-nodejs');   // or require('oidc-caep-risc-nodejs') on Node.js 24.22.1+
 ```
 
 ## The configuration
@@ -68,7 +68,7 @@ Names follow oidc-caep-client where the two overlap (`metadataUrl`, `client_id`,
 | `client_id` | required | Also accepted as `clientId`. |
 | `clientSecret` | required for the secret methods | The secret, `env:NAME`, or `file:path` (relative to the configuration file). |
 | `privateKey` | required for `private_key_jwt` | PEM PKCS#8, a path, `env:` or `file:`. |
-| `privateKeyAlg` | `RS256` | The algorithm of the client assertion. |
+| `privateKeyAlg` | the key's | The algorithm of the client assertion: it must fit the key (an RSA key may pick `RS256`/`RS384`/`RS512`/`PS256`/`PS384`/`PS512`; default `RS256`) and be in the provider's `token_endpoint_auth_signing_alg_values_supported` when it publishes one. |
 | `tokenEndpointAuthMethod` | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. `none` is refused. |
 | `redirectUri` | required | Where the provider sends the browser. `https`, or `http` on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). Also `redirect_uri`. A per-request `redirectUri` passed to `authorize` is held to the same rule. |
 | `postLogoutRedirectUri` | — | Sent on the end-session URL when the provider has one. The same rule as `redirectUri`. |
@@ -79,7 +79,10 @@ Names follow oidc-caep-client where the two overlap (`metadataUrl`, `client_id`,
 | `acrValues` | — | `acr_values` for every authorization request (a space-separated string or an array). The ID token from the code exchange must carry `acr`, and it must be one of them. |
 | `par` | `auto` | `auto` uses pushed authorization when the provider advertises it, `always` requires it, `never` puts the parameters on the authorization URL. When the provider sets `require_pushed_authorization_requests`, `auto` always pushes and `never` fails at creation. |
 | `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` includes `ES256`, `always` fails at creation when it does not, `never` sends no proofs. |
-| `dpopKey` | — | The DPoP private key: a P-256 PEM, a path, `env:` or `file:`. Without it, an ES256 key is generated when the relying party is created and held in memory only. Name one when several processes share sign-ins. |
+| `dpopKey` | — | The DPoP private key: a PEM or a private JWK (any key the library signs with; Ed448 refused until rcbj/iya-sts#2708), a path, `env:` or `file:`. Without it, a key for `dpopAlg` is generated when the relying party is created and held in memory only. Name one when several processes share sign-ins. |
+| `dpopAlg` | the key's, or `ES256` | The DPoP proof algorithm (`ES256`, `ML-DSA-65`, `ML-DSA-44-ES256`, ...). The provider must list it in `dpop_signing_alg_values_supported`. |
+| `encryptionKeys` | — | This client's private encryption keys for JWE ID Tokens and UserInfo: a JWK Set or array of private JWKs, inline JSON, a path, `env:` or `file:`. See [Encryption algorithms](../../docs/algorithms.md#encryption-algorithms). |
+| `allowCbcJwe` | `false` | Also accept `A128CBC-HS256`, `A192CBC-HS384` and `A256CBC-HS512` content encryption. |
 | `clockToleranceSec` | `30` | How far the two clocks may disagree, for the ID token's `exp`, `iat` and `auth_time`. An `iat` further than this in the future is refused. |
 | `maxIdTokenAgeSec` | `600` | Refuse an ID token whose `iat` is older than this. |
 | `allowInsecure` | `false` | Allow an `http` issuer and endpoints. It does not relax the redirect-URI rule. |
@@ -100,20 +103,25 @@ Names follow oidc-caep-client where the two overlap (`metadataUrl`, `client_id`,
 
 `complete` refuses an access token, ID token, or refresh token on the redirect. It checks `state`, checks `iss` (and requires it when the provider advertises `authorization_response_iss_parameter_supported`), and accepts a code once. The token request authenticates the client, sends the code verifier, and carries a DPoP proof when DPoP is in use. The response must carry an ID token, and its `token_type` must be `DPoP` when a proof was sent and `Bearer` when none was (case-insensitive).
 
-The ID token is verified with `jose` against the provider's JWKS (fetched with this process's TLS settings, not by `jose` itself):
+The ID token (and a signed UserInfo response) is verified with node:crypto (`src/ssf/jws.ts`, the same verifier as the Security Event Tokens) against the provider's JWKS, fetched with this process's TLS settings:
 
-- `alg` is the pinned one, or one of `idTokenSigningAlgs` (default `RS256`) that the provider advertises. `none` is refused. HMAC is refused unless it was named.
+- `alg` is the pinned one, or one of `idTokenSigningAlgs` (default `RS256`) that the provider advertises. `none` is refused. HMAC (`HS256`, `HS384`, `HS512`) is refused unless it was named, and then the client secret is the key and must be at least the hash's length (RFC 7518 section 3.2).
+- The algorithms (`ASYMMETRIC_JWS_ALGS`, and HMAC when named) and the key rules are in [Signature algorithms](../../docs/algorithms.md#signature-algorithms).
 - `typ` is `JWT` or `application/jwt`, in any case; `requireIdTokenTypAndAtHash: false` also lets it be absent. `at+jwt`, `secevent+jwt`, and a header with `crit` are refused.
 - `iss`, `aud` (and `azp` when the audience has more than this client), `nonce`, `exp`, `iat` within `maxIdTokenAgeSec` and not more than `clockToleranceSec` in the future, and `auth_time` when `max_age` was sent.
 - `acr`, when `acr_values` was requested: present, and one of the requested values. A refresh does not check `acr` again.
-- `at_hash` against the access token: required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
+- `at_hash` against the access token (the left half of the hash iya-sts uses for the `alg`, from the table in [Signature algorithms](../../docs/algorithms.md#signature-algorithms)): required whenever the token response carries one, unless `requireIdTokenTypAndAtHash` is `false` (then checked when present). `c_hash`, when present, against the code.
 - A refresh that returns a new ID token must name the same `sub`.
 
 `clientCredentials(scope)` takes an access token for the application itself, with a DPoP proof when DPoP is in use. The demo's receiver uses it with `ssf.manage`, through `signalsRequest`.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
+
 ## DPoP
 
-With `dpop` of `auto` (the default) and a provider that advertises `ES256` in `dpop_signing_alg_values_supported`, the relying party generates a P-256 key when it is created (or reads `dpopKey`) and signs a proof (`typ: dpop+jwt`, the public `jwk` in the header, `jti`, `htm`, `htu` without query or fragment, `iat`) for every request to the PAR endpoint and the token endpoint (code, refresh and client-credentials grants), and for every resource request made with a DPoP-bound token: UserInfo, `fetchResource`, and every call `signalsRequest` sends to the Shared Signals transmitter. A resource proof also carries `ath`. `usesDpop` and `dpopThumbprint` say whether it is in use and with which key.
+With `dpop` of `auto` (the default) and a provider that advertises the DPoP algorithm (`dpopAlg`, the `dpopKey`'s, or `ES256`) in `dpop_signing_alg_values_supported`, the relying party generates a key for it when it is created (or reads `dpopKey`) and signs a proof (`typ: dpop+jwt`, the public `jwk` in the header, `jti`, `htm`, `htu` without query or fragment, `iat`) for every request to the PAR endpoint and the token endpoint (code, refresh and client-credentials grants), and for every resource request made with a DPoP-bound token: UserInfo, `fetchResource`, and every call `signalsRequest` sends to the Shared Signals transmitter. A resource proof also carries `ath`. `usesDpop` and `dpopThumbprint` say whether it is in use and with which key.
 
 A 400 `use_dpop_nonce` from the authorization server, or a 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` from a resource server, is retried once with the nonce the response gave. The latest `DPoP-Nonce` from each server origin is kept and sent on the next proof to it.
 

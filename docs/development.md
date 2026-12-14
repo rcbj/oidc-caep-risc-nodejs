@@ -14,13 +14,13 @@ That image runs `npm test` (which builds the library first) and the manifest che
 
 `npm run build` compiles `packages/oidc-caep-risc-nodejs/src` to `dist/` with TypeScript 7, strict. The tests are not part of that compilation. Node runs them by stripping the types.
 
-Node.js 22.18 or later is required to run the TypeScript sources. The published package is JavaScript and runs on Node 22.12 or later (`require()` of an ES module).
+Node.js 24.22.1 or later is required (`engines: >=24.22.1`), for the TypeScript sources and for the published JavaScript: it is the release that fixes HTTP2Shell (CVE-2026-111497). Node.js 24.8 is the oldest Node.js 24 whose node:crypto has every signature algorithm the library verifies (ML-DSA with a context string, SLH-DSA, Ed448, secp256k1). `require()` of the package works on it too.
 
 ## Continuous integration
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), then the demo image: the sign-in page and a `/login` redirect that carries `response_type=code` and `code_challenge` |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), the same suite on Node 24.22.1 (the engines floor), then the demo image: the sign-in page and a `/login` redirect that carries `response_type=code` and `code_challenge` |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs, and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 

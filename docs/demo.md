@@ -30,7 +30,7 @@ To run it without Docker, after the setup script:
 npm start
 ```
 
-`npm start` is `node demo/server.ts`. Node 22.18 or later runs the TypeScript as it is. The library has to be built first (`npm run build`) because the demo imports the package, and the package's entry is `dist/`.
+`npm start` is `node demo/server.ts`. Node.js 24.22.1 or later runs the TypeScript as it is. The library has to be built first (`npm run build`) because the demo imports the package, and the package's entry is `dist/`.
 
 ## What you can do
 

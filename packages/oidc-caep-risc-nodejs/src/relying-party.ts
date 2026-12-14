@@ -4,17 +4,18 @@
 // stay in this process, in a per-session cache the application reads a valid access token from.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import type { JWTVerifyGetKey } from 'jose';
 import { applyClientAuth, loadPrivateKey, type SigningKey } from './client-auth.ts';
 import { checkRedirectUri, finishConfig, readConfigFile, type RelyingPartyConfig, type ResolvedConfig } from './config.ts';
 import { discoverProvider, type ProviderMetadata } from './discovery.ts';
-import { DPOP_ALG, DpopSigner, asksForNonce } from './dpop.ts';
+import { DpopSigner, asksForNonce } from './dpop.ts';
+import { checkEncryptionKey, decryptCompactJwe, isCompactJwe, publicEncryptionJwk, type EncJwk } from './jwe.ts';
 import { OidcError, type OidcErrorCode } from './errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
 import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
 import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
+import type { Jwk } from './ssf/jws.ts';
 
 /** An access token is renewed when it has this little time left. */
 const RENEW_BEFORE_MS = 30_000;
@@ -151,6 +152,8 @@ export class RelyingParty {
   readonly metadata: ProviderMetadata;
   readonly #key: SigningKey | undefined;
   readonly #dpop: DpopSigner | undefined;
+  /** This client's private encryption keys, for JWE ID Tokens and UserInfo. */
+  readonly #encryptionKeys: EncJwk[];
   readonly #pep: EmbeddedPep | null;
   readonly #store: TokenStore;
   /**
@@ -158,11 +161,11 @@ export class RelyingParty {
    * it cancelled, and a cancelled refresh never writes its tokens back.
    */
   readonly #renewing = new Map<string, { promise: Promise<AccessToken>; cancelled: boolean }>();
-  #jwks: JWTVerifyGetKey | undefined;
+  #jwks: Jwk[] | undefined;
   /** Counts JWKS fetches, so a validation that failed knows whether another caller already refetched. */
   #jwksVersion = 0;
   /** The JWKS fetch in flight: every caller that needs the keys meanwhile waits for this one. */
-  #jwksFetch: Promise<JWTVerifyGetKey> | undefined;
+  #jwksFetch: Promise<Jwk[]> | undefined;
   #algorithms: string[];
   readonly #usedCodes = new Map<string, number>();
   #clientCredentials: { scope: string; token: ClientCredentials; until: number } | undefined;
@@ -175,6 +178,7 @@ export class RelyingParty {
     this.metadata = metadata;
     this.#key = key;
     this.#dpop = dpop;
+    this.#encryptionKeys = config.encryptionKeys ?? [];
     this.#pep = pep;
     this.#store = store;
     this.#algorithms = idTokenAlgorithms(metadata.id_token_signing_alg_values_supported, config.idTokenSignedResponseAlg, config.idTokenSigningAlgs);
@@ -233,14 +237,28 @@ export class RelyingParty {
     }
     if (config.par === 'always' && !parEndpoint) throw new OidcError('discovery', 'par is always, and the provider has no pushed authorization endpoint');
     const dpopAlgs = metadata.dpop_signing_alg_values_supported;
-    const dpopOffered = !!dpopAlgs && dpopAlgs.includes(DPOP_ALG);
-    if (config.dpop === 'always' && !dpopOffered) {
-      throw new OidcError('discovery', dpopAlgs
-        ? `dpop is always, and the provider does not accept ${DPOP_ALG} proofs (${dpopAlgs.join(', ')})`
-        : 'dpop is always, and the provider does not advertise dpop_signing_alg_values_supported');
+    let dpop: DpopSigner | undefined;
+    if (config.dpop !== 'never') {
+      // The key (and with it the algorithm) first; then whether the provider takes that algorithm.
+      const signer = await DpopSigner.create(config.dpopKeyPem, config.dpopAlg ? { alg: config.dpopAlg } : {});
+      const offered = !!dpopAlgs && dpopAlgs.includes(signer.alg);
+      if (config.dpop === 'always' && !offered) {
+        throw new OidcError('discovery', dpopAlgs
+          ? `dpop is always, and the provider does not accept ${signer.alg} proofs (${dpopAlgs.join(', ')})`
+          : 'dpop is always, and the provider does not advertise dpop_signing_alg_values_supported');
+      }
+      if (offered) dpop = signer;
     }
-    const dpop = config.dpop !== 'never' && dpopOffered ? await DpopSigner.create(config.dpopKeyPem) : undefined;
-    const key = config.privateKeyPem ? await loadPrivateKey(config.privateKeyPem, config.privateKeyAlg) : undefined;
+    const key = config.privateKeyPem
+      ? loadPrivateKey(config.privateKeyPem, config.privateKeyAlg, metadata.token_endpoint_auth_signing_alg_values_supported)
+      : undefined;
+    for (const jwk of config.encryptionKeys ?? []) {
+      try {
+        checkEncryptionKey(jwk);
+      } catch (err) {
+        throw new OidcError('config', (err as Error).message, { cause: err });
+      }
+    }
     // pep.ts, and through it iya-pep, load only when a pep section is present.
     const pep = config.pep != null ? await (await import('./pep.ts')).buildEmbeddedPep(config, metadata, dpop) : null;
     return new RelyingParty(config, metadata, key, dpop, pep, options.tokenStore ?? new MemoryTokenStore());
@@ -282,6 +300,15 @@ export class RelyingParty {
   /** Whether this client sends DPoP proofs, and so receives DPoP-bound tokens. */
   get usesDpop(): boolean {
     return !!this.#dpop;
+  }
+
+  /**
+   * The public halves of this client's encryption keys, as a JWK Set to register with the provider
+   * (`jwks`, with `id_token_encrypted_response_alg`/`_enc` and `userinfo_encrypted_response_alg`/`_enc`).
+   * Empty when no `encryptionKeys` are configured.
+   */
+  get encryptionJwks(): { keys: EncJwk[] } {
+    return { keys: this.#encryptionKeys.map(publicEncryptionJwk) };
   }
 
   /** The DPoP key's JWK thumbprint (the `dpop_jkt` sent), or `undefined` when DPoP is not in use. */
@@ -532,7 +559,8 @@ export class RelyingParty {
     if (answer.status !== 200) throw new OidcError('protocol', `userinfo answered ${answer.status}`);
     let claims: Record<string, unknown>;
     if (answer.contentType.includes('application/jwt')) {
-      claims = await this.#idToken(answer.body.trim(), { algorithms: this.#algorithms, requireTypAndAtHash: false });
+      const signed = await this.#decrypted(answer.body.trim(), 'the UserInfo response');
+      claims = await this.#idToken(signed, { algorithms: this.#algorithms, requireTypAndAtHash: false });
     } else {
       let body: unknown;
       try {
@@ -632,7 +660,7 @@ export class RelyingParty {
   }
 
   /** The provider's keys. One fetch at a time: concurrent callers share the one in flight. */
-  async #keys(force = false): Promise<JWTVerifyGetKey> {
+  async #keys(force = false): Promise<Jwk[]> {
     if (!force && this.#jwks) return this.#jwks;
     this.#jwksFetch ??= fetchJwks(this.metadata.jwks_uri, this.tls()).then((keys) => {
       this.#jwks = keys;
@@ -654,10 +682,13 @@ export class RelyingParty {
     // without one it must be a Bearer token (RFC 9449 section 5).
     if (this.#dpop && !/^dpop$/i.test(tokenType)) throw new OidcError('protocol', `a DPoP proof was sent and the token_type is ${tokenType}, not DPoP`);
     if (!this.#dpop && !/^bearer$/i.test(tokenType)) throw new OidcError('protocol', `no DPoP proof was sent and the token_type is ${tokenType}, not Bearer`);
+    // An encrypted ID token is opened here, so everything after sees (and keeps, for id_token_hint)
+    // the signed ID token inside it (OpenID Connect RP-Initiated Logout section 2).
+    const idToken = typeof parsed.id_token === 'string' ? await this.#decrypted(parsed.id_token, 'the ID token') : undefined;
     return {
       access_token: access,
       token_type: tokenType,
-      ...(typeof parsed.id_token === 'string' ? { id_token: parsed.id_token } : {}),
+      ...(idToken !== undefined ? { id_token: idToken } : {}),
       ...(typeof parsed.refresh_token === 'string' ? { refresh_token: parsed.refresh_token } : {}),
       ...(typeof parsed.expires_in === 'number' ? { expires_in: parsed.expires_in } : {}),
       ...(typeof parsed.scope === 'string' ? { scope: parsed.scope } : {}),
@@ -682,6 +713,22 @@ export class RelyingParty {
     }
   }
 
+
+  /**
+   * A signed token as it came, or the signed token inside a JWE (nested JWT: signed, then encrypted).
+   * The inner token must be a compact JWS; an unsigned or doubly encrypted one is refused, and the
+   * caller verifies its signature as usual.
+   */
+  async #decrypted(token: string, what: string): Promise<string> {
+    if (!isCompactJwe(token)) return token;
+    if (!this.#encryptionKeys.length) throw new OidcError('decryption', `${what} is encrypted (JWE), and this client has no encryptionKeys`);
+    const opened = await decryptCompactJwe(token, this.#encryptionKeys, { what, ...(this.config.allowCbcJwe ? { allowCbc: true } : {}) });
+    const inner = opened.plaintext.toString('utf8');
+    if (inner.split('.').length !== 3 || !/^[A-Za-z0-9_\-.]+$/.test(inner)) {
+      throw new OidcError('decryption', `${what} is encrypted but not signed inside; this client requires a signed JWT in the JWE`);
+    }
+    return inner;
+  }
 
   /** Refuses a code this process has already exchanged. Recorded before the token request, so a replay never spends it twice. */
   #rememberCode(code: string): void {

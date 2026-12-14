@@ -1,17 +1,21 @@
 // A stub OpenID Provider for the relying-party tests: discovery, PAR, the authorization endpoint,
 // the token endpoint (code, refresh and client-credentials grants), UserInfo, and DPoP (RFC 9449)
-// with nonces. It signs ID tokens with node:crypto; the client verifies them with jose. Every switch
-// on the stub is a property a test sets; reset() puts them all back.
+// with nonces. It signs ID tokens with node:crypto (RS256, HS256, or a test's signer); the client
+// verifies them with its own ssf/jws.ts. Every switch on the stub is a property a test sets; reset()
+// puts them all back.
 
 import assert from 'node:assert/strict';
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { calculateJwkThumbprint, decodeProtectedHeader, importJWK, importSPKI, jwtVerify, type JWK } from 'jose';
+import { calculateJwkThumbprint, decodeProtectedHeader, importSPKI, jwtVerify, type JWK } from 'jose';
 import type { RelyingParty, RelyingPartyConfig } from '../src/index.ts';
+import { encryptCompactJweForTest, type EncJwk } from '../src/jwe.ts';
+import { jwkThumbprint } from '../src/signing-key.ts';
+import { verifyJws, type Jwk } from '../src/ssf/jws.ts';
 
 export const CLIENT = 'oidc-caep-risc-nodejs-demo';
-export const SECRET = 'test-secret';
+export const SECRET = 'test-secret-of-at-least-sixty-four-octets-for-hs512-0123456789abcd';
 export const SCOPES = 'openid profile email offline_access ssf.read ssf.manage';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -25,16 +29,28 @@ export function atHash(value: string): string {
   return digest.subarray(0, digest.length / 2).toString('base64url');
 }
 
-/** An ID token: RS256 with the provider's key, or HS256 with the client secret. */
-export function idToken(payload: object, options: { corrupt?: boolean; typ?: string | null; alg?: 'RS256' | 'HS256' } = {}): string {
-  const alg = options.alg ?? 'RS256';
+/** A signer a test puts on the stub in place of its RS256 key: any algorithm, with its public JWK. */
+export interface TestSigner {
+  alg: string;
+  jwk: Record<string, unknown> & { kid: string };
+  sign(input: Buffer): Buffer;
+  /** The at_hash for an access token under this algorithm and key. */
+  atHash(value: string): string;
+}
+
+/** An ID token: RS256 with the provider's key, HS256 with the client secret, or a test's signer. */
+export function idToken(payload: object, options: { corrupt?: boolean; typ?: string | null; alg?: 'RS256' | 'HS256'; signer?: TestSigner } = {}): string {
+  const alg = options.signer?.alg ?? options.alg ?? 'RS256';
   const typ = options.typ === undefined ? 'JWT' : options.typ;
-  const header = { alg, ...(alg === 'RS256' ? { kid: 'op' } : {}), ...(typ === null ? {} : { typ }) };
+  const kid = options.signer ? options.signer.jwk.kid : alg === 'RS256' ? 'op' : undefined;
+  const header = { alg, ...(kid ? { kid } : {}), ...(typ === null ? {} : { typ }) };
   const h = Buffer.from(JSON.stringify(header)).toString('base64url');
   const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  let sig = alg === 'HS256'
-    ? createHmac('sha256', SECRET).update(`${h}.${p}`).digest('base64url')
-    : sign('sha256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+  let sig = options.signer
+    ? options.signer.sign(Buffer.from(`${h}.${p}`)).toString('base64url')
+    : alg === 'HS256'
+      ? createHmac('sha256', SECRET).update(`${h}.${p}`).digest('base64url')
+      : sign('sha256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
   if (options.corrupt) sig = `${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`;
   return `${h}.${p}.${sig}`;
 }
@@ -80,6 +96,18 @@ const PERSISTENT = {
   refreshFails: false,
   /** How long the token endpoint waits before answering, in milliseconds: a slow provider. */
   tokenDelayMs: 0,
+  /** The client's public keys for private_key_jwt; unset, the RS256 key behind clientPem. */
+  clientJwks: undefined as Jwk[] | undefined,
+  /** Advertised token_endpoint_auth_signing_alg_values_supported; unset, the member is absent. */
+  tokenAuthAlgs: undefined as string[] | undefined,
+  /** The alg of every client assertion the stub accepted. */
+  assertionAlgs: [] as string[],
+  /** Encrypt the ID token and a JWT UserInfo response to this client key (nested: signed, then encrypted). */
+  encryptTo: undefined as { jwk: EncJwk; alg: string; enc: string } | undefined,
+  /** Answer UserInfo as a signed JWT (application/jwt), encrypted when encryptTo is set. */
+  userinfoJwt: false,
+  /** Put an unsigned (alg none) token inside the JWE instead of the signed one. */
+  unsignedIdToken: false,
 };
 
 export type Stub = typeof PERSISTENT & {
@@ -98,6 +126,8 @@ export type Stub = typeof PERSISTENT & {
   challenges: number;
   /** How many times the JWKS was fetched. */
   jwksFetches: number;
+  /** Signs ID tokens in place of the RS256 key, and adds its key to the JWKS. reset() removes it. */
+  signer?: TestSigner;
   reset(): void;
   close(): Promise<void>;
 };
@@ -119,6 +149,8 @@ export async function startProvider(): Promise<Stub> {
     stub.grants = [];
     stub.challenges = 0;
     stub.jwksFetches = 0;
+    stub.assertionAlgs = [];
+    delete stub.signer;
   };
   let clientPublic: CryptoKey | undefined;
 
@@ -132,6 +164,7 @@ export async function startProvider(): Promise<Stub> {
     ...(stub.par || stub.requirePar ? { pushed_authorization_request_endpoint: `${stub.url}/par` } : {}),
     ...(stub.requirePar ? { require_pushed_authorization_requests: true } : {}),
     ...(stub.dpop ? { dpop_signing_alg_values_supported: stub.dpopAlgs } : {}),
+    ...(stub.tokenAuthAlgs ? { token_endpoint_auth_signing_alg_values_supported: stub.tokenAuthAlgs } : {}),
     response_types_supported: ['code'],
     subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: stub.idTokenAlgs,
@@ -152,10 +185,11 @@ export async function startProvider(): Promise<Stub> {
     try {
       const header = decodeProtectedHeader(proof) as Record<string, unknown>;
       if (header.typ !== 'dpop+jwt') return '!typ';
-      if (header.alg !== 'ES256') return '!alg';
-      const key = header.jwk as JWK;
-      if (!key || 'd' in key) return '!jwk';
-      const { payload } = await jwtVerify(proof, await importJWK(key, 'ES256'), { typ: 'dpop+jwt' });
+      if (typeof header.alg !== 'string' || !stub.dpopAlgs.includes(header.alg)) return '!alg';
+      const key = header.jwk as Jwk;
+      if (!key || 'd' in key || 'priv' in key) return '!jwk';
+      // The library's own verifier, which takes every algorithm the library signs with.
+      const { payload } = verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
       const htu = `${stub.url}${new URL(req.url ?? '/', stub.url).pathname}`;
       if (payload.htm !== req.method) return '!htm';
       if (payload.htu !== htu) return '!htu';
@@ -166,7 +200,8 @@ export async function startProvider(): Promise<Stub> {
         if (payload.ath !== createHash('sha256').update(accessToken).digest('base64url')) return '!ath';
       } else if (payload.ath !== undefined) return '!ath at the authorization server';
       if (stub.dpopNonce && payload.nonce !== stub.dpopNonce) return '!nonce';
-      const jkt = await calculateJwkThumbprint(key, 'sha256');
+      const jkt = jwkThumbprint(key);
+      if (key.kty !== 'AKP' && jkt !== await calculateJwkThumbprint(key as JWK, 'sha256')) return '!thumbprint';
       stub.proofs.push({
         where, htm: String(payload.htm), htu: String(payload.htu), jkt,
         ...(typeof payload.nonce === 'string' ? { nonce: payload.nonce } : {}),
@@ -178,7 +213,17 @@ export async function startProvider(): Promise<Stub> {
     }
   }
 
-  function tokenFor(row: Issued, jkt: string | undefined): Record<string, unknown> {
+  /** The token as it is, or nested in a JWE to the client's key when encryptTo is set. */
+  async function encrypted(token: string): Promise<string> {
+    if (!stub.encryptTo) return token;
+    if (stub.unsignedIdToken) {
+      const [, payload] = token.split('.');
+      token = `${Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')}.${payload}.`;
+    }
+    return encryptCompactJweForTest(Buffer.from(token, 'ascii'), stub.encryptTo.jwk, stub.encryptTo.alg, stub.encryptTo.enc, { cty: 'JWT' });
+  }
+
+  async function tokenFor(row: Issued, jkt: string | undefined): Promise<Record<string, unknown>> {
     const accessToken = randomBytes(16).toString('hex');
     const refreshToken = randomBytes(16).toString('hex');
     const now = Math.floor(Date.now() / 1000);
@@ -194,9 +239,9 @@ export async function startProvider(): Promise<Stub> {
       preferred_username: row.sub,
       sid: row.sid,
       ...(row.acr ? { acr: row.acr } : {}),
-      ...(stub.omitAtHash ? {} : { at_hash: stub.badAtHash ? 'aaaa' : atHash(accessToken) }),
+      ...(stub.omitAtHash ? {} : { at_hash: stub.badAtHash ? 'aaaa' : stub.signer ? stub.signer.atHash(accessToken) : atHash(accessToken) }),
     };
-    const token = idToken(payload, { corrupt: stub.corrupt, typ: stub.typ, alg: stub.signAlg });
+    const token = await encrypted(idToken(payload, { corrupt: stub.corrupt, typ: stub.typ, alg: stub.signAlg, ...(stub.signer ? { signer: stub.signer } : {}) }));
     refresh.set(refreshToken, row);
     access.set(accessToken, { claims: payload, ...(jkt ? { jkt } : {}) });
     stub.aud = CLIENT;
@@ -223,6 +268,19 @@ export async function startProvider(): Promise<Stub> {
     if (params.get('client_secret')) return params.get('client_id') === CLIENT && params.get('client_secret') === SECRET;
     const assertion = params.get('client_assertion');
     if (!assertion) return false;
+    if (stub.clientJwks) {
+      try {
+        const header = decodeProtectedHeader(assertion);
+        const alg = String(header.alg);
+        if (stub.tokenAuthAlgs && !stub.tokenAuthAlgs.includes(alg)) return false;
+        const { payload } = verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
+        if (payload.iss !== CLIENT || payload.sub !== CLIENT || payload.aud !== stub.url) return false;
+        stub.assertionAlgs.push(alg);
+        return true;
+      } catch {
+        return false;
+      }
+    }
     clientPublic ??= await importSPKI(clientSpki, 'RS256');
     try {
       const verified = await jwtVerify(assertion, clientPublic, { issuer: CLIENT, audience: stub.url, subject: CLIENT });
@@ -255,7 +313,7 @@ export async function startProvider(): Promise<Stub> {
         if (url.pathname === '/.well-known/openid-configuration') return json(200, metadata());
         if (url.pathname === '/jwks') {
           stub.jwksFetches += 1;
-          return json(200, { keys: [jwk] });
+          return json(200, { keys: stub.signer ? [jwk, stub.signer.jwk] : [jwk] });
         }
         if (url.pathname === '/userinfo') {
           const authorization = String(req.headers.authorization ?? '');
@@ -269,6 +327,12 @@ export async function startProvider(): Promise<Stub> {
             if (jkt !== row.jkt) return json(401, { error: 'invalid_dpop_proof', detail: jkt }, { 'www-authenticate': 'DPoP error="invalid_dpop_proof"' });
           } else if (scheme !== 'Bearer') {
             return json(401, { error: 'invalid_token' });
+          }
+          if (stub.userinfoJwt) {
+            const signed = idToken({ ...row.claims, nonce: undefined }, { typ: 'JWT', alg: stub.signAlg, ...(stub.signer ? { signer: stub.signer } : {}) });
+            res.writeHead(200, { 'content-type': 'application/jwt' });
+            res.end(await encrypted(signed));
+            return;
           }
           return json(200, row.claims);
         }
@@ -332,9 +396,9 @@ export async function startProvider(): Promise<Stub> {
             if (!row) return json(400, { error: 'invalid_grant' });
             // The refreshed ID token carries the acr the stub is set to now, so a test can show that
             // the refresh path does not check acr again.
-            const minted = tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);
+            const minted = await tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);
             const claims = access.get(String(minted.access_token))!.claims;
-            return json(200, { ...minted, id_token: idToken({ ...claims, nonce: undefined }, { typ: stub.typ, alg: stub.signAlg }) });
+            return json(200, { ...minted, id_token: await encrypted(idToken({ ...claims, nonce: undefined }, { typ: stub.typ, alg: stub.signAlg, ...(stub.signer ? { signer: stub.signer } : {}) })) });
           }
           const code = params.get('code') ?? '';
           const row = codes.get(code);
@@ -345,7 +409,7 @@ export async function startProvider(): Promise<Stub> {
           if (got !== row.challenge) return json(400, { error: 'invalid_grant', error_description: 'pkce' });
           if (row.jkt && row.jkt !== jkt) return json(400, { error: 'invalid_grant', error_description: 'dpop_jkt does not match the proof' });
           codes.delete(code);
-          return json(200, tokenFor(row, jkt));
+          return json(200, await tokenFor(row, jkt));
         }
         json(404, { error: 'not_found' });
       })().catch((err: Error) => {

@@ -12,6 +12,7 @@
 import type * as IyaPep from 'iya-pep';
 import type { ResolvedConfig } from './config.ts';
 import type { DpopSigner } from './dpop.ts';
+import { JwsSigningKey } from './signing-key.ts';
 import { OidcError } from './errors.ts';
 import type { ProviderMetadata } from './discovery.ts';
 import { subjectId, subjectProperties, type PepLogin } from './pep-subject.ts';
@@ -152,7 +153,8 @@ export async function buildEmbeddedPep(config: ResolvedConfig, metadata: Provide
 
   // Against the created PEP's own thumbprint, with the package's helper, as Rust's pep.rs does.
   const pepKey = engine.keyThumbprint();
-  const privateThumb = config.privateKeyPem ? mod.pemThumbprint(config.privateKeyPem) : undefined;
+  // RFC 7638 thumbprints from this library's own key loader, which reads every key type it signs with.
+  const privateThumb = config.privateKeyPem ? JwsSigningKey.fromText(config.privateKeyPem).thumbprint : undefined;
   if (privateThumb && privateThumb === pepKey) {
     throw new OidcError('config', 'pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own');
   }

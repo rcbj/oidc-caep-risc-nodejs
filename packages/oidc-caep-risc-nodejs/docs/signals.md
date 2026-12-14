@@ -72,4 +72,4 @@ A handler that throws is logged. The SET is still acknowledged, so a bug in a ha
 
 `start` reads `/.well-known/ssf-configuration` (the issuer path with the well-known segment inserted, then the same path appended), loads the JWKS, and uses this application's poll stream or creates one. `verify(state)` asks the transmitter for a verification event. The demo shows that event only on the account that asked.
 
-Polls do not overlap. A signature that does not verify is reported back as `invalid_key` on the next poll, after one refresh of the JWKS. The poll timer does not keep the process alive.
+Each SET's signature is verified against the transmitter's JWKS with the same verifier as the ID token, with any algorithm in `ASYMMETRIC_JWS_ALGS` ([Signature algorithms](../../../docs/algorithms.md#signature-algorithms)). The key is chosen by `kid`, never from the token, and must fit the algorithm. HMAC and `none` are refused. Polls do not overlap. A signature that does not verify is reported back as `invalid_key` on the next poll, after one refresh of the JWKS. The poll timer does not keep the process alive.

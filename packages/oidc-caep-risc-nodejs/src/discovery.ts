@@ -1,5 +1,6 @@
 import { OidcError } from './errors.ts';
 import { send, type TlsOptions } from './http.ts';
+import { SUPPORTED_JWS_ALGS } from './ssf/jws.ts';
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -11,10 +12,12 @@ export function trimTrailingSlashes(s: string): string {
   return s.slice(0, end);
 }
 
-/** Asymmetric JWS algorithms this client verifies. HMAC algorithms are accepted only when named explicitly. */
-export const ASYMMETRIC_JWS_ALGS = Object.freeze([
-  'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA', 'Ed25519',
-]);
+/**
+ * Asymmetric JWS algorithms this client verifies (an ID token, a signed UserInfo response, a SET): RSA,
+ * ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and composite ML-DSA (Node.js
+ * 24.8 or later; the engines floor is 24.22.1, the HTTP2Shell fix). HMAC algorithms are accepted only when named.
+ */
+export const ASYMMETRIC_JWS_ALGS: readonly string[] = SUPPORTED_JWS_ALGS;
 
 /**
  * The scopes the demo and {@link RelyingParty} ask for unless the configuration names others.
@@ -50,6 +53,13 @@ export interface ProviderMetadata {
   require_pushed_authorization_requests?: boolean;
   /** RFC 9449: the DPoP proof algorithms the provider accepts. */
   dpop_signing_alg_values_supported?: string[];
+  /** The client assertion algorithms the token endpoint accepts. */
+  token_endpoint_auth_signing_alg_values_supported?: string[];
+  /** JWE algorithms the provider can encrypt ID Tokens and UserInfo with (OpenID Connect Discovery). */
+  id_token_encryption_alg_values_supported?: string[];
+  id_token_encryption_enc_values_supported?: string[];
+  userinfo_encryption_alg_values_supported?: string[];
+  userinfo_encryption_enc_values_supported?: string[];
 }
 
 /** The issuer a discovery URL was built from: the URL with `/.well-known/openid-configuration` removed. */
@@ -102,7 +112,9 @@ export function validateProviderMetadata(raw: unknown, expectedIssuer?: string):
   for (const key of ['userinfo_endpoint', 'end_session_endpoint', 'pushed_authorization_request_endpoint', 'revocation_endpoint'] as const) {
     if (doc[key] !== undefined) metadata[key] = mustBeUrl(doc[key], key);
   }
-  for (const key of ['token_endpoint_auth_methods_supported', 'code_challenge_methods_supported', 'scopes_supported', 'grant_types_supported', 'dpop_signing_alg_values_supported'] as const) {
+  for (const key of ['token_endpoint_auth_methods_supported', 'code_challenge_methods_supported', 'scopes_supported', 'grant_types_supported', 'dpop_signing_alg_values_supported',
+    'token_endpoint_auth_signing_alg_values_supported', 'id_token_encryption_alg_values_supported', 'id_token_encryption_enc_values_supported',
+    'userinfo_encryption_alg_values_supported', 'userinfo_encryption_enc_values_supported'] as const) {
     if (doc[key] !== undefined) {
       if (!Array.isArray(doc[key])) throw new OidcError('discovery', `${key} must be an array`);
       metadata[key] = (doc[key] as unknown[]).map(String);
