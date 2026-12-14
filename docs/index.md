@@ -19,6 +19,11 @@ It is TypeScript and works from JavaScript, needs no web framework, and depends 
 
 MIT licensed. © 2026 Iya CyberSecurity Solutions, LLC.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
+
 ## Install
 
 ```sh

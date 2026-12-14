@@ -14,6 +14,11 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/).
 | [`demo`](demo) | A traditional server-rendered web application, run in one container. |
 | [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | Registers the confidential client on a running iya-sts and creates a test user. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## License
 
 MIT © 2026 Iya CyberSecurity Solutions, LLC. See [LICENSE](LICENSE).
