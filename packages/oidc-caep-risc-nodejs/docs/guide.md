@@ -80,7 +80,7 @@ const request = await rp.authorize({
 
 `expectedSub` makes the callback fail if the provider authenticates someone else.
 
-The transaction has to survive until the callback. The demo seals it in an `HttpOnly` cookie, `oidc_txn`, scoped to `/callback`, `SameSite=Lax`. A top-level redirect back from the provider sends a Lax cookie. Sign the cookie. Do not put the code verifier anywhere the page's script can read.
+The transaction has to survive until the callback. The demo seals it in an `HttpOnly` cookie, `oidc_caep_risc_nodejs_txn`, scoped to `/callback`, `SameSite=Lax`. A top-level redirect back from the provider sends a Lax cookie. Sign the cookie. Do not put the code verifier anywhere the page's script can read.
 
 ## 3. The callback
 

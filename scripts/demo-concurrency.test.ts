@@ -259,12 +259,12 @@ describe('the demo with several users at once', { concurrency: 1 }, () => {
     // nothing, not even through a later sign-in callback of the browser that planted it.
     const mallory = new Browser(base);
     await signIn(mallory, 'mallory');
-    const planted = mallory.value('aset')!;
+    const planted = mallory.value('oidc_caep_risc_nodejs_sid')!;
     const victim = new Browser(base);
-    victim.set('aset', planted);
+    victim.set('oidc_caep_risc_nodejs_sid', planted);
     const signedIn = await signIn(victim, 'trent');
     assert.equal(signedIn.status, 303, log);
-    assert.notEqual(victim.value('aset'), planted, 'the set has a new id');
+    assert.notEqual(victim.value('oidc_caep_risc_nodejs_sid'), planted, 'the set has a new id');
     assert.ok(await canOpen(victim, signedIn.account));
     assert.ok(!(await canOpen(mallory, signedIn.account)), 'the planted id does not reach the person who signed in');
     const again = await signIn(mallory, 'mallory');
@@ -275,7 +275,7 @@ describe('the demo with several users at once', { concurrency: 1 }, () => {
     // A set id planted between /login and the callback: the callback is refused, not merged into it.
     const other = new Browser(base);
     const path = await providerAnswer(await other.get('/login'), 'victor');
-    other.set('aset', mallory.value('aset')!);
+    other.set('oidc_caep_risc_nodejs_sid', mallory.value('oidc_caep_risc_nodejs_sid')!);
     const [refused] = await finishTogether(other, [path]);
     assert.equal(refused!.status, 400, log);
     assert.equal(await subjectOf(mallory), 'mallory', 'the planted set is unchanged');

@@ -1,7 +1,7 @@
 // The demo: a traditional server-rendered web application that signs people in with OpenID Connect
 // through oidc-caep-risc-nodejs. node:http and nothing else; Node runs this TypeScript file as it is.
 //
-// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `aset`, naming an ACCOUNT SET: the people
+// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `oidc_caep_risc_nodejs_sid`, naming an ACCOUNT SET: the people
 // signed in to it, each a session of their own (their own OpenID Connect login, events and live channel).
 // Which one a tab shows is in its URL, `/u/<account>/`, an id stable for as long as that person stays
 // signed in, so two tabs can show two people at once and an account that ends never makes another tab
@@ -36,26 +36,28 @@
 // not contact a transmitter. An event that revokes a session, or disables, purges or compromises an
 // account, ends the matching local sessions, and their open tabs are told at once.
 //
-// Two cookies. `oidc_txn` holds the outstanding transactions (state, nonce, code verifier) and the
+// Two cookies. `oidc_caep_risc_nodejs_txn` holds the outstanding transactions (state, nonce, code verifier) and the
 // account set they were started from, HMAC-signed, path /, SameSite=Lax: /login reads it to keep earlier
 // tabs' transactions outstanding, and the provider brings the browser back with a top-level GET, which
-// sends a Lax cookie. `aset` is the account set, SameSite=Lax.
+// sends a Lax cookie. `oidc_caep_risc_nodejs_sid` is the account set, SameSite=Lax. Both names start
+// with this repository's: browsers do not separate cookies by port, so a generic name (`aset`, which
+// every Node demo used) let two demos on one host overwrite each other's sign-in.
 //
 // CONCURRENCY. Node serves requests concurrently, so two tabs of one browser can finish signing in at
 // once, each holding the same cookies. Each state is consumed once (consumeState). Per-user state lives
 // in `sessions` and `accountSets`, never in a process-wide "current user".
 //
 // ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
-// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
-// and records that id in `oidc_txn`. A callback merges into the browser's set only when the `aset` it
-// carries is live and is the one `oidc_txn` recorded; it never renames the set, so two tabs of one
-// browser finishing at once both land in it. It takes only its own transaction out of `oidc_txn`. A
-// callback that finds a live `aset` other than the one it started from is refused rather than merged
+// browser away, so an `oidc_caep_risc_nodejs_sid` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in `oidc_caep_risc_nodejs_txn`. A callback merges into the browser's set only when the `oidc_caep_risc_nodejs_sid` it
+// carries is live and is the one `oidc_caep_risc_nodejs_txn` recorded; it never renames the set, so two tabs of one
+// browser finishing at once both land in it. It takes only its own transaction out of `oidc_caep_risc_nodejs_txn`. A
+// callback that finds a live `oidc_caep_risc_nodejs_sid` other than the one it started from is refused rather than merged
 // into it or replacing it. No set id ever leads to another one.
 //
 // A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
 // callback to place its person creates the set and claims the browser's other outstanding states; a
-// callback whose `oidc_txn` names a claimed state while that set is live is from the same browser, found
+// callback whose `oidc_caep_risc_nodejs_txn` names a claimed state while that set is live is from the same browser, found
 // no set because the first response has not reached it yet, and creates no session: its cached tokens
 // are removed, nothing is tracked, and the tab is told to sign in again. The claim is by state, which
 // only that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
@@ -169,8 +171,8 @@ function consumeState(state: string): boolean {
 
 /**
  * States of a browser whose first account set a callback created, each with that set: the creating
- * callback's own state and every other state its `oidc_txn` named. A callback with no live set whose
- * `oidc_txn` names one of these while that set is still live is a second sign-in from the same browser
+ * callback's own state and every other state its `oidc_caep_risc_nodejs_txn` named. A callback with no live set whose
+ * `oidc_caep_risc_nodejs_txn` names one of these while that set is still live is a second sign-in from the same browser
  * that finished at the same moment, and is not placed. Nothing here is ever used to reach a set.
  * Capped by count.
  */
@@ -401,6 +403,11 @@ function unseal<T>(token: string | undefined): T | undefined {
   }
 }
 
+/** The account set's cookie. Unique to this demo: another demo on the same host keeps its own. */
+const SET_COOKIE = 'oidc_caep_risc_nodejs_sid';
+/** The outstanding transactions' cookie. */
+const TXN_COOKIE = 'oidc_caep_risc_nodejs_txn';
+
 function cookies(req: IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of (req.headers.cookie ?? '').split(';')) {
@@ -419,7 +426,7 @@ function cookie(name: string, value: string, opts: { path?: string; maxAge?: num
 }
 
 function accountsOf(req: IncomingMessage): Array<{ sid: string; session: Session }> {
-  return accountsOfSet(cookies(req).aset);
+  return accountsOfSet(cookies(req)[SET_COOKIE]);
 }
 
 function accountsOfSet(setId: string | undefined): Array<{ sid: string; session: Session }> {
@@ -718,15 +725,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       ...(hint ? { loginHint: hint } : {}),
       ...(again ? { expectedSub: again.session.login.subject } : {}),
     });
-    const before = unseal<Pending>(cookies(req).oidc_txn)?.txns ?? [];
-    const setNow = cookies(req).aset;
+    const before = unseal<Pending>(cookies(req)[TXN_COOKIE])?.txns ?? [];
+    const setNow = cookies(req)[SET_COOKIE];
     // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
     const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
     const txns = [request, ...before].slice(0, 3).map(({ url: _url, ...txn }) => txn);
-    const setCookies = [cookie('oidc_txn', sealed({ txns, ...(set ? { set } : {}) }), { maxAge: 600 })];
+    const setCookies = [cookie(TXN_COOKIE, sealed({ txns, ...(set ? { set } : {}) }), { maxAge: 600 })];
     if (set) {
       const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
-      setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+      setCookies.push(cookie(SET_COOKIE, set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
     }
     res.writeHead(302, { location: request.url, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     res.end();
@@ -735,14 +742,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (url.pathname === '/callback' && method === 'GET') {
     const rp = await relyingParty();
-    const pending = unseal<Pending>(cookies(req).oidc_txn);
+    const pending = unseal<Pending>(cookies(req)[TXN_COOKIE]);
     const state = url.searchParams.get('state') ?? '';
     const txn = pending?.txns.find((t) => sameState(t.state, state));
     // Only this sign-in's transaction leaves the cookie: another tab's is still outstanding.
     const left = (pending?.txns ?? []).filter((t) => t !== txn);
     const pendingWith = (set: string | undefined) => left.length
-      ? cookie('oidc_txn', sealed({ txns: left, ...(set ? { set } : {}) }), { maxAge: 600 })
-      : cookie('oidc_txn', '', { maxAge: 0 });
+      ? cookie(TXN_COOKIE, sealed({ txns: left, ...(set ? { set } : {}) }), { maxAge: 600 })
+      : cookie(TXN_COOKIE, '', { maxAge: 0 });
     // The session id whose tokens the relying party has cached, until a session holds them.
     let cached: string | undefined;
     try {
@@ -760,7 +767,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       // From here to the receiver calls there is no await, so no other callback changes the sets
       // between this look at them and the write.
       const states = (pending?.txns ?? []).map((t) => t.state);
-      const setNow = cookies(req).aset;
+      const setNow = cookies(req)[SET_COOKIE];
       // The browser's set, only when its cookie is the set this sign-in started from (or a callback of
       // this browser created since): a set id planted in between is not merged into.
       const live = pending?.set && setNow === pending.set && accountSets.has(pending.set) ? pending.set : undefined;
@@ -804,7 +811,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
       res.writeHead(303, {
         location: `/u/${account}/`,
-        'set-cookie': [pendingWith(setId), cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })],
+        'set-cookie': [pendingWith(setId), cookie(SET_COOKIE, setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })],
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
       });
@@ -870,7 +877,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       await receiver?.untrack(sid);
       tell(sid, 'signed-out', {});
     }
-    res.writeHead(303, { location: '/', 'set-cookie': cookie('aset', '', { maxAge: 0 }), 'cache-control': 'no-store' });
+    res.writeHead(303, { location: '/', 'set-cookie': cookie(SET_COOKIE, '', { maxAge: 0 }), 'cache-control': 'no-store' });
     res.end();
     return;
   }

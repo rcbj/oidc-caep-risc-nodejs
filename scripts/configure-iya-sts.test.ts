@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_NAME, PEP_KEY_IN_SECTION, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, GRANTS, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_NAME, PEP_KEY_IN_SECTION, SET_ATTRIBUTES, SSF_ROLES, filesOf, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, userAttributes, writePepSection } from './configure-iya-sts.ts';
 import { demoPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
 
@@ -55,7 +55,17 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(body.fields.oauthResponseType, ['code']);
     assert.equal(body.fields.oauthTokenEndpointAuthMethod, 'client_secret_basic');
     assert.equal(body.fields.oauthIdTokenSignedResponseAlg, 'RS256');
-    assert.ok(plan.some((call) => call.when === 'exists' && JSON.stringify(call.body).includes('"attribute":"oauthIdTokenSignedResponseAlg","value":"RS256"')));
+    // A re-run sets the ID token algorithm (applications/add refuses it) and adds everything else.
+    const algorithm = plan.filter((call) => call.when === 'exists' && JSON.stringify(call.body).includes('"attribute":"oauthIdTokenSignedResponseAlg"'));
+    assert.equal(algorithm.length, 1);
+    assert.match(algorithm[0].path, /\/admin-api\/applications\/set$/);
+    assert.deepEqual(algorithm[0].body, { application: 'oidc-caep-risc-nodejs-demo', attribute: 'oauthIdTokenSignedResponseAlg', value: 'RS256' });
+    for (const attribute of ['oauthClientId', 'oauthTokenEndpointAuthMethod', 'oauthRedirectUri', 'oauthGrantType', 'appAllowedProtocol']) {
+      const calls = plan.filter((call) => call.when === 'exists' && (call.body as { attribute?: string }).attribute === attribute);
+      assert.ok(calls.length > 0, attribute);
+      assert.ok(calls.every((call) => call.path.endsWith('/admin-api/applications/add')), attribute);
+    }
+    assert.deepEqual([...SET_ATTRIBUTES], ['oauthIdTokenSignedResponseAlg']);
     assert.deepEqual(body.fields.oauthAllowedScope, files.scopes);
     assert.equal(body.fields.oauthRedirectUri && (body.fields.oauthRedirectUri as string[])[0], 'http://localhost:3000/callback');
     assert.equal('appCorsOrigin' in body.fields, false);
