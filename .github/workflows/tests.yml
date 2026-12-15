@@ -120,7 +120,7 @@ jobs:
           echo "$loc" | grep -q 'response_type=code' || fail "/login did not send response_type=code: $loc"
           echo "$loc" | grep -q 'code_challenge=' || fail "/login did not send a PKCE challenge: $loc"
           echo "$loc" | grep -q 'code_challenge_method=S256' || fail "/login did not send S256: $loc"
-          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: oidc_txn=.*SameSite=Lax' || fail "no transaction cookie"
+          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: oidc_caep_risc_nodejs_txn=.*SameSite=Lax' || fail "no transaction cookie"
           echo "Smoke test passed."
 
       - name: Container logs

@@ -38,6 +38,8 @@ docker compose up --build
 
 Open <http://localhost:3000> and sign in as `oidc-demo-user`. Unless `OIDC_DEMO_USER_PASSWORD` sets its password, iya-sts generates one, and the install script writes it to `demo/generated/oidc-demo-user.password` (created mode 0600) and prints only that path, never the password. See [Running the demo](docs/demo.md) and [Setting up iya-sts](docs/configure.md).
 
+Against a product-mode iya-sts (`transactions.enforce` is `on`), the install script creates an `Iya-Transaction-ID` for each call the management API marks (`roles/add-member`, `users/set-password`), with the same token that makes the call; an iya-sts that will not create one for a client-credentials token needs rcbj/iya-sts#2761, or the realm's `transactions.enforce` set to `warn`. Running the script again is safe: it adds the list fields with `applications/add` and sets `oauthIdTokenSignedResponseAlg` with `applications/set`. The demo's cookies are `oidc_caep_risc_nodejs_sid` and `oidc_caep_risc_nodejs_txn`, so another demo on the same host keeps its own sign-in.
+
 ## Develop
 
 ```sh

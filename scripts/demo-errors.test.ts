@@ -113,7 +113,7 @@ describe('the demo error pages', () => {
     const login = await fetch(`${demo.base}/login`, { redirect: 'manual' });
     assert.equal(login.status, 302);
     const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
-    const txn = /oidc_txn=[^;]+/.exec(login.headers.get('set-cookie') ?? '')![0];
+    const txn = /oidc_caep_risc_nodejs_txn=[^;]+/.exec(login.headers.get('set-cookie') ?? '')![0];
     const query = new URLSearchParams({ state, error: 'access_denied', error_description: `the key ${MARKER} was refused` });
     const refused = await fetch(`${demo.base}/callback?${query}`, { redirect: 'manual', headers: { cookie: txn } });
     const body = await refused.text();
