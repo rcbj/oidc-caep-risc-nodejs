@@ -25,6 +25,10 @@
  * The management API token is minted as iya-sts's seeded client sts-api-client (client_credentials,
  * HTTP Basic), audienced to <base>/admin-api, scope admin:read admin:write. The secret is
  * ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.
+ *
+ * A call to an operation the management API marks (roles/add-member, users/set-password) carries a
+ * fresh Iya-Transaction-ID, which product mode's transactions.enforce=on requires: AdminTransactions.
+ * A re-run sets oauthIdTokenSignedResponseAlg with applications/set (SET_ATTRIBUTES).
  */
 
 import { execFileSync } from 'node:child_process';
@@ -43,6 +47,14 @@ export const SSF_ROLES = [
   { scope: 'ssf.read', role: 'SSF_READ', group: 'ssf-read' },
   { scope: 'ssf.manage', role: 'SSF_MANAGE', group: 'ssf-manage' },
 ] as const;
+
+/**
+ * The fields a re-run sends through applications/set rather than applications/add. add refuses
+ * oauthIdTokenSignedResponseAlg ("not one of the 73 values it accepts"); set replaces it. The other
+ * single-valued fields this script sends, oauthClientId and oauthTokenEndpointAuthMethod, are the
+ * other way round (add takes them, set refuses them), so they stay on add with the lists.
+ */
+export const SET_ATTRIBUTES: ReadonlySet<string> = new Set(['oauthIdTokenSignedResponseAlg']);
 
 export const GRANTS = ['authorization_code', 'refresh_token', 'client_credentials'] as const;
 
@@ -339,6 +351,14 @@ export function planFor(files: DemoFiles, base: string, testUser: string): Call[
   }
   for (const [attribute, raw] of Object.entries(fields)) {
     const values = Array.isArray(raw) ? raw.map(String) : [String(raw)];
+    if (SET_ATTRIBUTES.has(attribute)) {
+      calls.push({
+        method: 'POST', path: `${base}/admin-api/applications/set`, when: 'exists',
+        why: `set ${attribute}`,
+        body: { application: files.clientId, attribute, value: values[0] },
+      });
+      continue;
+    }
     for (const value of values) {
       calls.push({
         method: 'POST', path: `${base}/admin-api/applications/add`, when: 'exists',
@@ -418,6 +438,123 @@ async function json(url: string, ca: string | undefined, init: { method?: string
   }
   if (answer.status === 401 || answer.status === 403) throw new Error(`${init.method ?? 'GET'} ${url} answered ${answer.status}: ${JSON.stringify(body).slice(0, 300)}`);
   return { status: answer.status, body };
+}
+
+/** One answer from /admin-api: the status and the JSON body ({} when there is none). */
+export type AdminReply = { status: number; body: Record<string, unknown> };
+
+/**
+ * One /admin-api request, as the transaction layer sends it. `path` is under `<base>/admin-api`
+ * ('' for the index, '/roles/add-member', or one with a query). `headers` are added to the
+ * request's own. It answers any status; it may throw on a transport failure or a status the
+ * caller treats as fatal.
+ */
+export type AdminSend = (method: string, path: string, token: string, body: unknown, headers: Record<string, string>) => Promise<AdminReply>;
+
+export const TRANSACTION_HEADER = 'Iya-Transaction-ID';
+
+/**
+ * iya-sts's transaction identifiers. In product mode `transactions.enforce` is `on`, and an operation
+ * the management API marks (its index row's `transaction` is `{"type":"api"}`: roles/add-member,
+ * users/set-password and others) is refused with 400 `transaction_required` unless the call carries
+ * an `Iya-Transaction-ID`. A program creates one per call with `POST /admin-api/transactions`
+ * (`{"operation":<operationId>,"type":"api"}`), using THE SAME access token that makes the call:
+ * the identifier is bound to that token's jti, and it is good for one use.
+ *
+ * The index (`GET /admin-api`) is read once, with the first token that asks. When it cannot be read,
+ * or the create is refused (an iya-sts without rcbj/iya-sts#2761 answers 403
+ * `transaction_forbidden`), the call goes without the header: under `warn` or `off` it runs, and
+ * under `on` {@link adminCall} turns the refusal into a message that says what to do.
+ *
+ * The identifier and the status handle are secrets. Neither is logged, printed or kept.
+ */
+export class AdminTransactions {
+  readonly #send: AdminSend;
+  readonly #log: (line: string) => void;
+  /** METHOD + ' ' + /admin-api path → operationId, for the marked operations only. */
+  #marked: Promise<Map<string, string> | null> | undefined;
+
+  constructor(send: AdminSend, log: (line: string) => void = (line) => console.log(line)) {
+    this.#send = send;
+    this.#log = log;
+  }
+
+  /** The marked operations from the index, read once; null when the index is unavailable. */
+  #index(token: string): Promise<Map<string, string> | null> {
+    this.#marked ??= (async () => {
+      let answer: AdminReply;
+      try {
+        answer = await this.#send('GET', '', token, undefined, {});
+      } catch (err) {
+        this.#log(`  The /admin-api index could not be read (${(err as Error).message.slice(0, 200)}); calls go without a transaction identifier.`);
+        return null;
+      }
+      const operations = answer.body.operations;
+      if (answer.status !== 200 || !Array.isArray(operations)) {
+        this.#log(`  The /admin-api index answered ${answer.status} without operations; calls go without a transaction identifier.`);
+        return null;
+      }
+      const marked = new Map<string, string>();
+      for (const row of operations as Array<Record<string, unknown>>) {
+        const transaction = row?.transaction as { type?: unknown } | null | undefined;
+        if (!transaction || transaction.type !== 'api') continue;
+        if (typeof row.method !== 'string' || typeof row.path !== 'string' || typeof row.operationId !== 'string') continue;
+        marked.set(`${row.method.toUpperCase()} ${row.path}`, row.operationId);
+      }
+      return marked;
+    })();
+    return this.#marked;
+  }
+
+  /** The operationId of a call when the index marks it, else undefined. */
+  async operationOf(method: string, path: string, token: string): Promise<string | undefined> {
+    const marked = await this.#index(token);
+    return marked?.get(`${method.toUpperCase()} /admin-api${path.split('?')[0]}`);
+  }
+
+  /**
+   * The headers one call needs: a fresh `Iya-Transaction-ID` for a marked operation, created with
+   * `token`, the token that will make the call. {} for any other call, and when none can be created.
+   */
+  async headersFor(method: string, path: string, token: string): Promise<Record<string, string>> {
+    const operation = await this.operationOf(method, path, token);
+    if (!operation) return {};
+    let answer: AdminReply;
+    try {
+      answer = await this.#send('POST', '/transactions', token, { operation, type: 'api' }, {});
+    } catch (err) {
+      this.#log(`  No transaction identifier for ${operation} (${(err as Error).message.slice(0, 200)}); calling without one.`);
+      return {};
+    }
+    const id = answer.body.transactionId;
+    if (answer.status !== 200 || typeof id !== 'string' || !id) {
+      const why = typeof answer.body.error === 'string' ? answer.body.error : `status ${answer.status}`;
+      this.#log(`  iya-sts did not create a transaction identifier for ${operation} (${why}); calling without one.`);
+      return {};
+    }
+    return { [TRANSACTION_HEADER]: id };
+  }
+}
+
+/** Whether iya-sts refused a call for want of a transaction identifier. */
+export function transactionRequired(answer: AdminReply): boolean {
+  return answer.status === 400 && answer.body.error === 'transaction_required';
+}
+
+/** What to do when a marked call was refused anyway. */
+export function transactionRequiredMessage(method: string, path: string): string {
+  return `${method.toUpperCase()} /admin-api${path.split('?')[0]} was refused with transaction_required: this iya-sts enforces `
+    + 'transaction identifiers (transactions.enforce is on) and did not create one for this script\'s client-credentials '
+    + 'token. Run an iya-sts that includes rcbj/iya-sts#2761, or set the realm\'s transactions.enforce to warn '
+    + '(POST /admin-api/config/set {"key":"transactions.enforce","value":"warn"}), then run this script again.';
+}
+
+/** One /admin-api call with the transaction identifier it needs, if any; a transaction_required refusal throws. */
+export async function adminCall(transactions: AdminTransactions, send: AdminSend, method: string, path: string, token: string, body?: unknown): Promise<AdminReply> {
+  const headers = await transactions.headersFor(method, path, token);
+  const answer = await send(method, path, token, body, headers);
+  if (transactionRequired(answer)) throw new Error(transactionRequiredMessage(method, path));
+  return answer;
 }
 
 const errorsOf = (body: Record<string, unknown>) => ([] as unknown[]).concat(body.errors ?? []).map(String);
@@ -530,17 +667,22 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   if (!adminSecret) throw new Error('neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.');
   const token = await mintAdminToken(base, ca, adminSecret);
   let securityToken = '';
+  const adminSend: AdminSend = (method, path, bearer, body, extra) => json(`${base}/admin-api${path}`, ca, {
+    method,
+    headers: {
+      accept: 'application/json',
+      authorization: `Bearer ${bearer}`,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...extra,
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  // A marked operation (roles/add-member, users/set-password) gets a fresh Iya-Transaction-ID,
+  // created with the token that makes the call.
+  const transactions = new AdminTransactions(adminSend);
   const api = async (path: string, body: unknown, method = 'POST', security = false) => {
     if (security && !securityToken) securityToken = await mintAdminToken(base, ca, adminSecret, 'admin:read admin:security');
-    return json(`${base}/admin-api${path}`, ca, {
-      method,
-      headers: {
-        accept: 'application/json',
-        authorization: `Bearer ${security ? securityToken : token}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
+    return adminCall(transactions, adminSend, method, path, security ? securityToken : token, body);
   };
 
   const minted = !onDisk;

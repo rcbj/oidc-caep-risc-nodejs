@@ -13,6 +13,12 @@ node scripts/configure-iya-sts.ts --dry-run
 
 The token is minted the way iya-sts's own tools mint one: the seeded client `sts-api-client`, grant `client_credentials`, HTTP Basic, audience `<base>/admin-api`, scope `admin:read admin:write`. The secret is `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`. On a compose stack that secret is in OpenBao; iya-sts's management API docs say how to read it.
 
+## Transaction identifiers
+
+In product mode iya-sts's `transactions.enforce` is `on`, and an operation the management API marks (its row in the `GET /admin-api` index has `transaction: {"type":"api"}`; this script calls two, `roles/add-member` and `users/set-password`) is refused with 400 `transaction_required` unless it carries an `Iya-Transaction-ID`. The script reads that index once. Before each marked call it creates an identifier with `POST /admin-api/transactions` (`{"operation":"<operationId>","type":"api"}`), using the same access token that makes the call, and sends it as `Iya-Transaction-ID`. Each identifier is used once. Neither it nor the status handle is printed or kept.
+
+When the index cannot be read, or iya-sts refuses to create an identifier (one without rcbj/iya-sts#2761 answers 403 `transaction_forbidden` to a client-credentials token), the call goes without the header. Under `warn` or `off` it runs. If it is then refused with `transaction_required`, the script stops and says what to do: run an iya-sts that includes rcbj/iya-sts#2761, or set the realm's `transactions.enforce` to `warn` (`POST /admin-api/config/set {"key":"transactions.enforce","value":"warn"}`).
+
 ## What it registers
 
 The application id is the file's `client_id` (`oidc-caep-risc-nodejs-demo`). The protocols are `oauth2` and `oidc`. The fields are:
@@ -40,7 +46,7 @@ It also turns on `authn.multipleAccounts`, so one browser can hold several signe
 
 ## The secret, and running it again
 
-The secret is written to `demo/generated/client-secret` (created mode 0600, and never printed: a dry run's plan does not hold it) only when that file is missing and the application is created now. A later run adds redirect URIs, grants, and scopes that are missing. It does not send a new secret.
+The secret is written to `demo/generated/client-secret` (created mode 0600, and never printed: a dry run's plan does not hold it) only when that file is missing and the application is created now. A later run adds redirect URIs, grants, and scopes that are missing with `applications/add`, and sets `oauthIdTokenSignedResponseAlg` with `applications/set` (`add` refuses that field). It does not send a new secret.
 
 If the application already exists and the secret file is missing, the script stops. It will not rotate the secret out from under a deployment that still has the old one.
 
