@@ -92,6 +92,10 @@ The library sends no request object (JAR): with PAR the authorization parameters
 
 `test/outbound.test.ts` signs with every algorithm, verifies each with the library's own verifier, and signs in with each as the DPoP and the client assertion algorithm; with `OUTBOUND_ARTIFACTS_DIR` set it also writes them out for iya-sts's own verifiers (`sig-interop-vectors/outbound/tools/sts-verify.mjs`), which accept all of them (ES256K only where a product-mode realm lists it).
 
+### Request size with post-quantum DPoP
+
+A request bound with DPoP carries the access token and the proof in its headers, and post-quantum signatures make both large: about 18,200 characters when both are signed with ML-DSA-87, and about 13,500 with ML-DSA-65. This library sends such a request whole. The API or proxy that receives it must accept at least 32 KB of request headers; many stop at 8 or 16 KB by default and answer 431 (`userinfo()` then fails with an `OidcError` that names the status). Until yours accepts that much, `dpopAlg` can stay classical (`ES256`, the default).
+
 ## Encryption algorithms
 
 The library encrypts nothing. It **decrypts** ID Tokens (code and refresh responses) and UserInfo responses that the provider encrypted to it (JWE, RFC 7516), when `encryptionKeys` holds this client's private keys (`decryptCompactJwe` in `src/jwe.ts`, node:crypto alone). The token inside must be a signed JWT (nested: signed, then encrypted), which is then verified as usual; an unsigned one is refused. The signed token inside is what `login.idToken` keeps (for `id_token_hint`).
