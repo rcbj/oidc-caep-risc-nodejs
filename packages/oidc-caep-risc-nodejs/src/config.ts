@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
+import { readAuthorizationGrantProfiles } from './client-metadata.ts';
 import { DEFAULT_SCOPES, issuerFromMetadataUrl, trimTrailingSlashes, validateProviderMetadata, type ProviderMetadata } from './discovery.ts';
 import { OidcError } from './errors.ts';
 import type { EncJwk } from './jwe.ts';
@@ -90,6 +91,15 @@ export interface OidcConfigFile {
   allowCbcJwe?: boolean;
   /** `acr_values` for every authorization request: a space-separated string or an array. The ID token's `acr` must be one of them. */
   acrValues?: string | string[];
+  /**
+   * Authorization grant profiles this client implements (draft-ietf-oauth-identity-assertion-authz-grant).
+   * Set only profiles the application implements. Omitted, registration metadata and a Client ID
+   * Metadata Document leave `authorization_grant_profiles_supported` out. The library does not add
+   * `urn:ietf:params:oauth:grant-profile:id-jag`.
+   */
+  authorizationGrantProfilesSupported?: string[];
+  /** The registration name for {@link OidcConfigFile.authorizationGrantProfilesSupported}. The two must agree when both are set. */
+  authorization_grant_profiles_supported?: string[];
   /** Seconds of clock skew allowed on `exp`, `iat` and `auth_time`. Default 30. */
   clockToleranceSec?: number;
   /** The oldest ID token `iat` accepted, in seconds. Default 600. */
@@ -146,6 +156,11 @@ export interface ResolvedConfig {
   allowCbcJwe?: boolean;
   /** Space-separated `acr_values` sent on every authorization request. */
   acrValues?: string;
+  /**
+   * Authorization grant profiles this client implements. Absent when the configuration names none,
+   * so registration metadata and a Client ID Metadata Document omit the member.
+   */
+  authorizationGrantProfilesSupported?: readonly string[];
   clockToleranceSec: number;
   maxIdTokenAgeSec: number;
   allowInsecure: boolean;
@@ -166,7 +181,10 @@ type Defaulted = 'idTokenSigningAlgs' | 'requireIdTokenTypAndAtHash' | 'par' | '
  * left out. They are filled, and every member is checked, exactly as when the configuration is read
  * from a file.
  */
-export type RelyingPartyConfig = Omit<ResolvedConfig, Defaulted> & Partial<Pick<ResolvedConfig, Defaulted>>;
+export type RelyingPartyConfig = Omit<ResolvedConfig, Defaulted> & Partial<Pick<ResolvedConfig, Defaulted>> & {
+  /** Registration name for {@link ResolvedConfig.authorizationGrantProfilesSupported}. Dropped once the list is stored. */
+  authorization_grant_profiles_supported?: string[];
+};
 
 /** The ID token algorithms accepted when the configuration names none. */
 export const DEFAULT_ID_TOKEN_SIGNING_ALGS: readonly string[] = Object.freeze(['RS256']);
@@ -317,7 +335,13 @@ export function finishConfig(config: RelyingPartyConfig): ResolvedConfig {
     throw new OidcError('config', 'encryptionKeys must be a non-empty array of private JWKs');
   }
   const acrValues = acrList(config.acrValues);
-  const { acrValues: _acr, ...rest } = config;
+  const profiles = readAuthorizationGrantProfiles(config);
+  const {
+    acrValues: _acr,
+    authorizationGrantProfilesSupported: _profiles,
+    authorization_grant_profiles_supported: _wireProfiles,
+    ...rest
+  } = config;
   return {
     ...rest,
     redirectUri: checkRedirectUri(config.redirectUri, 'redirectUri'),
@@ -327,6 +351,7 @@ export function finishConfig(config: RelyingPartyConfig): ResolvedConfig {
     par: mode(config.par, 'par'),
     dpop: mode(config.dpop, 'dpop'),
     ...(acrValues ? { acrValues } : {}),
+    ...(profiles ? { authorizationGrantProfilesSupported: profiles } : {}),
     clockToleranceSec: seconds(config.clockToleranceSec, 'clockToleranceSec', 30),
     maxIdTokenAgeSec: seconds(config.maxIdTokenAgeSec, 'maxIdTokenAgeSec', 600),
     allowInsecure: config.allowInsecure === true,
@@ -442,6 +467,12 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
     ...(encryptionKeys ? { encryptionKeys } : {}),
     ...(doc.allowCbcJwe !== undefined ? { allowCbcJwe: doc.allowCbcJwe } : {}),
     ...(acrValues ? { acrValues } : {}),
+    ...(Object.hasOwn(doc, 'authorizationGrantProfilesSupported')
+      ? { authorizationGrantProfilesSupported: doc.authorizationGrantProfilesSupported }
+      : {}),
+    ...(Object.hasOwn(doc, 'authorization_grant_profiles_supported')
+      ? { authorization_grant_profiles_supported: doc.authorization_grant_profiles_supported }
+      : {}),
     ...(doc.clockToleranceSec !== undefined ? { clockToleranceSec: doc.clockToleranceSec } : {}),
     ...(doc.maxIdTokenAgeSec !== undefined ? { maxIdTokenAgeSec: doc.maxIdTokenAgeSec } : {}),
     allowInsecure,

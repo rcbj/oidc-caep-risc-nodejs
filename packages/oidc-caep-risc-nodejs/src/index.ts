@@ -19,6 +19,10 @@ export type {
 } from './relying-party.ts';
 export { DEFAULT_ID_TOKEN_SIGNING_ALGS, checkRedirectUri, finishConfig, parseEncryptionKeys, readConfigFile, resolveConfig } from './config.ts';
 export type { OidcConfigFile, RelyingPartyConfig, ResolvedConfig, TokenEndpointAuthMethod } from './config.ts';
+export {
+  ID_JAG_GRANT_PROFILE, clientIdMetadataDocument, dynamicRegistrationMetadata, normalizeGrantProfiles,
+} from './client-metadata.ts';
+export type { ClientMetadataOptions } from './client-metadata.ts';
 export { DPOP_ALG, DPOP_SIGNING_ALGS, DpopSigner, athOf, htuOf } from './dpop.ts';
 export { JwsSigningKey, PQ_SIGNING_ALGS, SIGNING_ALGS, chooseAlgorithm, jwkThumbprint } from './signing-key.ts';
 export type { Jwk } from './signing-key.ts';

@@ -5,6 +5,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { applyClientAuth, loadPrivateKey, type SigningKey } from './client-auth.ts';
+import { clientIdMetadataDocument as buildClientIdMetadataDocument, dynamicRegistrationMetadata } from './client-metadata.ts';
 import { checkRedirectUri, finishConfig, readConfigFile, type RelyingPartyConfig, type ResolvedConfig } from './config.ts';
 import { discoverProvider, type ProviderMetadata } from './discovery.ts';
 import { DpopSigner, asksForNonce } from './dpop.ts';
@@ -309,6 +310,43 @@ export class RelyingParty {
    */
   get encryptionJwks(): { keys: EncJwk[] } {
     return { keys: this.#encryptionKeys.map(publicEncryptionJwk) };
+  }
+
+  /**
+   * Client metadata for an RFC 7591 registration request: the redirect URI, the post-logout redirect
+   * when one is configured, `token_endpoint_auth_method`, and `scope`. `fields` are added and override
+   * those. `authorization_grant_profiles_supported` is included only when this configuration or
+   * `fields` sets the list. The client secret is not copied.
+   */
+  registrationMetadata(fields: Record<string, unknown> = {}): Record<string, unknown> {
+    return dynamicRegistrationMetadata(this.#clientMetadataFields(fields, true), {
+      authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
+    });
+  }
+
+  /**
+   * A Client ID Metadata Document for this client. The same members as {@link RelyingParty.registrationMetadata},
+   * except a secret `token_endpoint_auth_method` is left out (`private_key_jwt` is kept) and `client_id`
+   * is included only when it is an `https` URL. A secret in `fields` is refused.
+   */
+  clientIdMetadataDocument(fields: Record<string, unknown> = {}): Record<string, unknown> {
+    return buildClientIdMetadataDocument(this.#clientMetadataFields(fields, false), {
+      authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
+    });
+  }
+
+  #clientMetadataFields(fields: Record<string, unknown>, registration: boolean): Record<string, unknown> {
+    const auth = this.config.tokenEndpointAuthMethod;
+    const includeAuth = registration || auth === 'private_key_jwt';
+    const httpsClientId = this.config.clientId.startsWith('https://');
+    return {
+      ...(!registration && httpsClientId ? { client_id: this.config.clientId } : {}),
+      redirect_uris: [this.config.redirectUri],
+      ...(this.config.postLogoutRedirectUri ? { post_logout_redirect_uris: [this.config.postLogoutRedirectUri] } : {}),
+      ...(includeAuth ? { token_endpoint_auth_method: auth } : {}),
+      scope: this.config.scopes,
+      ...fields,
+    };
   }
 
   /** The DPoP key's JWK thumbprint (the `dpop_jkt` sent), or `undefined` when DPoP is not in use. */
