@@ -61,10 +61,10 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2",
-    "jose": "^6.2.19",
-    "typescript": "7.0.2"
+    "jose": "^6.3.1",
+    "typescript": "7.1.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {
