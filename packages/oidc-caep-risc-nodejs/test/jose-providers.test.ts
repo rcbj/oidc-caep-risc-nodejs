@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 import { createCipheriv, createPublicKey, diffieHellman, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { CompactEncrypt, compactDecrypt, compactVerify, errors } from 'jose';
+import { CompactEncrypt, compactDecrypt, compactVerify, errors, importJWK } from 'jose';
 import { JWE_DECRYPT_FAILED, OidcError, SIGNING_ALGS, SUPPORTED_JWE_ALGS } from '../src/index.ts';
-import { JOSE_RELEASE, JWE_ALGORITHMS, JWS_ALGORITHMS, iyaRows, jweProvider, jwsProvider } from '../src/jose/algorithms.ts';
+import { JOSE_RELEASE, JWE_ALGORITHMS, NODE_WEBCRYPTO_ML_DSA, JWS_ALGORITHMS, iyaRows, jweProvider, jwsProvider } from '../src/jose/algorithms.ts';
 import { concatKdf } from '../src/jose/iya-jwe.ts';
 import { decryptCompactJwe, encryptCompactJweForTest, type EncJwk } from '../src/jwe.ts';
 import { JwsSigningKey, signJws } from '../src/signing-key.ts';
@@ -23,6 +23,9 @@ import { SUPPORTED_JWS_ALGS, verifyCompactJws, verifyJws, type Jwk } from '../sr
  */
 const IYA_ROWS: Record<string, string> = {
   'JWS ES256K': 'none announced',
+  'JWS ML-DSA-44': NODE_WEBCRYPTO_ML_DSA,
+  'JWS ML-DSA-65': NODE_WEBCRYPTO_ML_DSA,
+  'JWS ML-DSA-87': NODE_WEBCRYPTO_ML_DSA,
   'JWS EdDSA/Ed448': 'none announced',
   'JWS SLH-DSA-SHA2-128s': 'none announced',
   'JWS SLH-DSA-SHAKE-128s': 'none announced',
@@ -89,7 +92,8 @@ describe('the JOSE provider table', () => {
   });
 
   it('still finds jose without each iya JWS row (when this fails, flip the row)', async () => {
-    for (const { table, key } of iyaRows().filter((r) => r.table === 'JWS' && !r.key.includes('/'))) {
+    // ML-DSA waits for Node, not for jose: jose already verifies it (the next test).
+    for (const { table, key } of iyaRows().filter((r) => r.table === 'JWS' && !r.key.includes('/') && r.row.expected !== NODE_WEBCRYPTO_ML_DSA)) {
       assert.equal(table, 'JWS');
       await assert.rejects(() => compactVerify(`${b64({ alg: key })}.${b64({})}.AAAA`, new Uint8Array(32), { algorithms: [key] }),
         (err: unknown) => err instanceof errors.JOSENotSupported, key);
@@ -98,6 +102,17 @@ describe('the JOSE provider table', () => {
     const ed448 = sigVectors.find((v) => v.file.endsWith('/EdDSA-ed448.json'))!;
     const pub = generateKeyPairSync('ed448').publicKey;
     await assert.rejects(() => compactVerify(ed448.token, pub, { algorithms: ['EdDSA'] }));
+  });
+
+  it('still finds jose able to verify ML-DSA, the rows that wait for Node (flip them when Node marks it stable)', async () => {
+    const rows = iyaRows().filter((r) => r.row.expected === NODE_WEBCRYPTO_ML_DSA).map((r) => r.key).sort();
+    assert.deepEqual(rows, ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']);
+    for (const alg of rows) {
+      const v = sigVectors.find((x) => x.alg === alg && x.expect === 'valid')!;
+      const key = await importJWK(v.jwks.keys[0]! as never, alg);
+      const { payload } = await compactVerify(v.token, key, { algorithms: [alg] });
+      assert.deepEqual(JSON.parse(Buffer.from(payload).toString('utf8')), v.payload, alg);
+    }
   });
 
   it('still finds jose without each iya JWE row (when this fails, flip the row)', async () => {

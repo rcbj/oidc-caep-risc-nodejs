@@ -13,8 +13,8 @@
 // (x || y, bare scalar) signs the -03 form.
 //
 // What the library itself sends (DPoP proofs, client assertions) is signed through signJws(), which
-// asks jose/algorithms.ts who signs: `jose` for RSA, ECDSA on the P curves, EdDSA on Ed25519 and
-// ML-DSA, and the signer below (the `iya` provider) for ES256K, Ed448, SLH-DSA and the composites.
+// asks jose/algorithms.ts who signs: `jose` for RSA, ECDSA on the P curves and EdDSA on Ed25519,
+// and the signer below (the `iya` provider) for ES256K, Ed448, ML-DSA, SLH-DSA and the composites.
 // JwsSigningKey.sign() and signBytes() stay synchronous and are that signer, for every algorithm.
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
