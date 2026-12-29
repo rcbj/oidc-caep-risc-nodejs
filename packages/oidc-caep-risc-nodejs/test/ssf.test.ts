@@ -6,7 +6,14 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { EVENT, OidcError, POLICIES_CHANGED_EVENT, SignalsReceiver, subjectOf, type SignalEvent } from '../src/index.ts';
+import { randomBytes } from 'node:crypto';
+import { inspect } from 'node:util';
+import {
+  EVENT, MemorySessionIndex, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, SignalsReceiver, StaticCacheKeyProvider, subjectOf,
+  type SignalEvent,
+} from '../src/index.ts';
+import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
+import { SharedMapStore } from './shared-store.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -347,3 +354,118 @@ describe('subjects on the stream', () => {
 });
 
 void OidcError;
+
+describe('Shared Signals events remove cached tokens through the store', { concurrency: 1 }, () => {
+  let stub: Stub;
+  let provider: ProviderStub;
+  before(async () => {
+    stub = await startTransmitter();
+    provider = await startProvider();
+  });
+  after(async () => {
+    await stub.close();
+    await provider.close();
+  });
+
+  const people = [
+    session('L-a1', 'alice', 'IDP-A1'), session('L-a2', 'alice', 'IDP-A2'),
+    session('L-b1', 'bob', 'IDP-B1'), session('L-c1', 'carol', 'IDP-C1'),
+  ];
+  const userOf = (person: string) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${person}` });
+  const cases: Array<{ name: string; type: string; subId: () => object; removed: string[]; ended: boolean }> = [
+    { name: 'CAEP session-revoked naming a provider session', type: EVENT.sessionRevoked,
+      subId: () => ({ format: 'complex', user: userOf('alice'), session: { format: 'opaque', id: 'IDP-A1' } }), removed: ['L-a1'], ended: true },
+    { name: 'CAEP session-revoked naming only the person', type: EVENT.sessionRevoked, subId: () => userOf('alice'), removed: ['L-a1', 'L-a2'], ended: true },
+    { name: 'CAEP credential-change', type: EVENT.credentialChange, subId: () => userOf('bob'), removed: ['L-b1'], ended: false },
+    { name: 'CAEP token-claims-change', type: EVENT.tokenClaimsChange, subId: () => userOf('alice'), removed: ['L-a1', 'L-a2'], ended: false },
+    { name: 'RISC sessions-revoked', type: EVENT.sessionsRevoked, subId: () => userOf('bob'), removed: ['L-b1'], ended: true },
+    { name: 'RISC account-disabled, by email', type: EVENT.accountDisabled, subId: () => ({ format: 'email', email: 'Carol@example.com' }), removed: ['L-c1'], ended: true },
+    { name: 'RISC account-purged', type: EVENT.accountPurged, subId: () => userOf('alice'), removed: ['L-a1', 'L-a2'], ended: true },
+    { name: 'RISC credential-compromise', type: EVENT.credentialCompromise, subId: () => userOf('carol'), removed: ['L-c1'], ended: true },
+    { name: 'RISC identifier-changed', type: EVENT.identifierChanged, subId: () => ({ format: 'email', email: 'bob@example.com' }), removed: ['L-b1'], ended: false },
+    { name: 'CAEP assurance-level-change (removes nothing)', type: EVENT.assuranceLevelChange, subId: () => userOf('alice'), removed: [], ended: false },
+  ];
+
+  for (const one of cases) {
+    it(`${one.name} removes exactly ${one.removed.join(', ') || 'nothing'}, as both processes see it`, async () => {
+      const rows = new Map<string, string>();
+      const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+      const here = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: keys });
+      const there = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: keys });
+      const ended: string[][] = [];
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url,
+        headers: () => ({ authorization: 'Bearer app-token' }),
+        relyingParty: here,
+        addSubjects: false,
+        onEndSessions: (ids) => { ended.push(ids); },
+        pollIntervalMs: 60_000,
+        log: { info() {}, warn() {}, error() {} },
+      });
+      await receiver.start();
+      receiver.stop();
+      for (const person of people) {
+        await there.storeSession(person.localId, {
+          subject: person.person, issuer: provider.url, idToken: `id-${person.localId}`, claims: { sub: person.person, sid: person.idpSession },
+          accessToken: `at-${person.localId}`, tokenType: 'Bearer', refreshToken: `rt-${person.localId}`, expiresAt: Date.now() + 3_600_000,
+        });
+        await receiver.track(person);
+      }
+      deliver(stub, one.type, one.subId());
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      for (const person of people) {
+        const gone = one.removed.includes(person.localId);
+        assert.equal(await there.sessionTokens(person.localId) === undefined, gone, `${person.localId} in the other process`);
+        assert.equal(await here.sessionTokens(person.localId) === undefined, gone, `${person.localId} in the receiving process`);
+      }
+      assert.deepEqual(ended, one.ended ? [one.removed] : []);
+    });
+  }
+
+  it('an ending event whose onEndSessions throws still removes the tokens', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: () => { throw new Error('the application failed'); },
+      pollIntervalMs: 60_000,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    const person = session('L-x1', 'xavier', 'IDP-X1');
+    await rp.storeSession(person.localId, {
+      subject: person.person, issuer: provider.url, idToken: 'i', claims: { sub: person.person },
+      accessToken: 'a', tokenType: 'Bearer', expiresAt: Date.now() + 3_600_000,
+    });
+    await receiver.track(person);
+    deliver(stub, EVENT.accountDisabled, userOf('xavier'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(person.localId), undefined);
+  });
+
+  it('without a receiver, nothing about the cache changes', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider, { signals: false }));
+    await rp.storeSession('kept', {
+      subject: 's', issuer: provider.url, idToken: 'i', claims: { sub: 's' }, accessToken: 'a', tokenType: 'Bearer', expiresAt: Date.now() + 3_600_000,
+    });
+    assert.equal((await rp.accessToken('kept')).accessToken, 'a');
+  });
+
+  it('the default memory index keeps nothing in the clear', () => {
+    const index = new MemorySessionIndex();
+    index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });
+    assert.deepEqual(index.byPerson('urn:uuid:secret-person'), ['L-secret']);
+    assert.deepEqual(index.byEmail('secret@example.com'), ['L-secret']);
+    assert.deepEqual(index.byIdpSession('IDP-SECRET'), ['L-secret']);
+    assert.equal(index.get('L-secret')?.email, 'secret@example.com');
+    const shown = inspect(index, { showHidden: true, depth: 10 }) + JSON.stringify(index) + String(index);
+    for (const secret of ['L-secret', 'secret-person', 'ecret@', 'IDP-SECRET']) assert.ok(!shown.includes(secret));
+    index.remove('L-secret');
+    assert.deepEqual(index.byPerson('urn:uuid:secret-person'), []);
+  });
+});

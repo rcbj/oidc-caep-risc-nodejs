@@ -48,7 +48,7 @@ export const RISC_EVENTS: readonly string[] = Object.values(EVENT).filter((uri) 
 export const DEFAULT_EVENTS_REQUESTED: readonly string[] = [
   EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
   EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
-  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired, EVENT.identifierChanged,
 ];
 
 /**
@@ -57,6 +57,17 @@ export const DEFAULT_EVENTS_REQUESTED: readonly string[] = [
  */
 export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
+];
+
+/**
+ * The events that remove the matching sessions' cached tokens by default: every ending event, and
+ * the ones after which the tokens no longer say what is true — the credential changed, the claims in
+ * the tokens changed, or the identifier they name changed. For these the application's session is
+ * not ended (unless the type is also in `endOn`); its next {@link RelyingParty.accessToken} finds no
+ * tokens, and the person signs in again.
+ */
+export const DEFAULT_TOKEN_REMOVING_EVENTS: readonly string[] = [
+  ...DEFAULT_ENDING_EVENTS, EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
 ];
 
 /** Who and what an event's subject names, in the terms the session index is searched by. */

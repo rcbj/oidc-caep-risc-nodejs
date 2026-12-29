@@ -17,7 +17,7 @@ import { trimTrailingSlashes, wellKnownUrls } from '../discovery.ts';
 import { OidcError } from '../errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from '../http.ts';
 import { POLICIES_CHANGED_EVENT, wantsEvents } from '../pep-subject.ts';
-import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
+import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
 import { MemorySessionIndex, type SessionIndex, type TrackedSession } from './session-index.ts';
 
@@ -83,6 +83,13 @@ export interface SignalsReceiverOptions {
   eventsRequested?: readonly string[];
   /** The event types that end the matching local sessions. */
   endOn?: readonly string[];
+  /**
+   * The event types that remove the matching sessions' cached tokens from `relyingParty`'s store,
+   * through the store, so every process that shares it sees the removal. Default
+   * {@link DEFAULT_TOKEN_REMOVING_EVENTS}: every ending event, and CAEP credential-change and
+   * token-claims-change and RISC identifier-changed. An ending event always removes them too.
+   */
+  removeTokensOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
   /** The session index. The default is this process's memory. */
@@ -125,6 +132,7 @@ export class SignalsReceiver {
   readonly #options: Omit<SignalsReceiverOptions, 'eventsRequested'> & {
     eventsRequested: string[];
     endOn: readonly string[];
+    removeTokensOn: readonly string[];
     pollIntervalMs: number;
     maxEvents: number;
     log: Pick<Console, 'info' | 'warn' | 'error'>;
@@ -163,6 +171,7 @@ export class SignalsReceiver {
     const { eventsRequested: _givenEvents, transmitter: _givenTransmitter, ...rest } = options;
     this.#options = {
       endOn: DEFAULT_ENDING_EVENTS,
+      removeTokensOn: DEFAULT_TOKEN_REMOVING_EVENTS,
       pollIntervalMs: 5000,
       maxEvents: 50,
       log: console,
@@ -502,6 +511,17 @@ export class SignalsReceiver {
                 this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
               }
             }
+          }
+        }
+      }
+      // The sessions' cached tokens go for every token-removing event, and for an ending event whose
+      // onEndSessions threw: the application's session may live on, its tokens do not.
+      if (!event.ended && sessions.length && (this.#options.removeTokensOn.includes(type) || this.#options.endOn.includes(type))) {
+        for (const id of sessions) {
+          try {
+            await this.#options.relyingParty?.removeSession(id);
+          } catch (err) {
+            this.#options.log.error(`ssf: removing the cached tokens of a session failed for ${type}: ${(err as Error).message}`);
           }
         }
       }

@@ -22,6 +22,8 @@ Anything else is delivered to `on` and left in place. `credential-change` is rec
 
 Pass `endOn` to choose a different set. The URIs are on `EVENT` in [the reference](../README.md).
 
+With `relyingParty` set, the matching sessions' cached tokens are also removed, through the token store, so every process sharing it sees the removal: for every ending event (even when `onEndSessions` throws), and for CAEP `credential-change`, `token-claims-change` and RISC `identifier-changed`, which do not end the application's session but leave it with no tokens until the person signs in again. `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`) chooses that set. See [The token cache](../../../docs/token-cache.md).
+
 ## Authentication
 
 iya-sts accepts an access token on `/ssf` when the token's scope includes `ssf.manage` and the application holds the `SSF_MANAGE` role. `ssf.manage` covers read. The token is the application's, from the client-credentials grant, not a person's access token. `rp.signalsRequest(scope)` sends every call with it: as a DPoP-bound token with a proof (`ath`, `htm`, `htu`, and a retry when the transmitter asks for a nonce) when DPoP is in use, as a Bearer token otherwise:
