@@ -43,21 +43,21 @@ function idTokenOptions(v: Vector) {
 
 describe('ID token signatures: the interop vectors', () => {
   for (const v of vectors) {
-    it(`${v.file}: ${v.expect}`, () => {
+    it(`${v.file}: ${v.expect}`, async () => {
       if (v.expect === 'valid') {
-        assert.deepEqual(verifyJws(v.token, v.jwks.keys, idTokenOptions(v)).payload, v.payload);
+        assert.deepEqual((await verifyJws(v.token, v.jwks.keys, idTokenOptions(v))).payload, v.payload);
       } else {
-        assert.throws(() => verifyJws(v.token, v.jwks.keys, idTokenOptions(v)), (err: unknown) => err instanceof OidcError && err.code === 'signature');
+        await assert.rejects(async () => verifyJws(v.token, v.jwks.keys, idTokenOptions(v)), (err: unknown) => err instanceof OidcError && err.code === 'signature');
       }
     });
   }
 
-  it('refuses an algorithm not on the allow-list, and an HMAC secret shorter than the hash', () => {
+  it('refuses an algorithm not on the allow-list, and an HMAC secret shorter than the hash', async () => {
     const es = vectors.find((v) => v.file.endsWith('/ES256.json'))!;
-    assert.throws(() => verifyJws(es.token, es.jwks.keys, { ...idTokenOptions(es), algorithms: ['RS256'] }), /does not verify \(accepted: RS256\)/);
+    await assert.rejects(async () => verifyJws(es.token, es.jwks.keys, { ...idTokenOptions(es), algorithms: ['RS256'] }), /does not verify \(accepted: RS256\)/);
     const hs = vectors.find((v) => v.file.endsWith('/HS512.json'))!;
-    assert.throws(() => verifyJws(hs.token, [], { ...idTokenOptions(hs), secret: 'short' }), /needs at least 64/);
-    assert.throws(() => verifyJws(hs.token, [], { algorithms: ['HS512'] }), /no client secret/);
+    await assert.rejects(async () => verifyJws(hs.token, [], { ...idTokenOptions(hs), secret: 'short' }), /needs at least 64/);
+    await assert.rejects(async () => verifyJws(hs.token, [], { algorithms: ['HS512'] }), /no client secret/);
   });
 });
 

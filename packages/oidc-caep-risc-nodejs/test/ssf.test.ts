@@ -120,11 +120,11 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
   before(async () => { stub = await startTransmitter(); });
   after(async () => { await stub.close(); });
 
-  it('verifies a SET against the JWKS and refuses another key', () => {
-    assert.deepEqual(verifyCompactJws(jws({ a: 1 }), [jwk]).payload, { a: 1 });
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, other.privateKey), [jwk]), /does not verify/);
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'RS256', kid: 'nope' }), [jwk]), /kid nope/);
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'none' }), [jwk]), /does not verify/);
+  it('verifies a SET against the JWKS and refuses another key', async () => {
+    assert.deepEqual((await verifyCompactJws(jws({ a: 1 }), [jwk])).payload, { a: 1 });
+    await assert.rejects(async () => verifyCompactJws(jws({ a: 1 }, other.privateKey), [jwk]), /does not verify/);
+    await assert.rejects(async () => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'RS256', kid: 'nope' }), [jwk]), /kid nope/);
+    await assert.rejects(async () => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'none' }), [jwk]), /does not verify/);
   });
 
   it('reads the same subject forms the browser client does', () => {

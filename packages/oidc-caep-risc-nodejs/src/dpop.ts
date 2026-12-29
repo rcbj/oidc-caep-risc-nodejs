@@ -7,7 +7,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OidcError } from './errors.ts';
 import { header, type HttpAnswer } from './http.ts';
-import { JwsSigningKey, SIGNING_ALGS, chooseAlgorithm, type Jwk } from './signing-key.ts';
+import { JwsSigningKey, SIGNING_ALGS, chooseAlgorithm, signJws, type Jwk } from './signing-key.ts';
 
 /** The algorithm a generated DPoP key signs with when the configuration names none. */
 export const DPOP_ALG = 'ES256';
@@ -105,7 +105,7 @@ export class DpopSigner {
       ...(accessToken ? { ath: athOf(accessToken) } : {}),
     };
     try {
-      return this.#key.sign({ typ: 'dpop+jwt', jwk: this.jwk }, claims, this.alg);
+      return await signJws(this.#key, { typ: 'dpop+jwt', jwk: this.jwk }, claims, this.alg);
     } catch (err) {
       throw new OidcError('protocol', `the DPoP proof could not be signed: ${(err as Error).message}`, { cause: err });
     }
