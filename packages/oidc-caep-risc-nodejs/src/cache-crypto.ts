@@ -9,6 +9,10 @@
 // What this module can do, it does: the random keys are made into KeyObjects (held by OpenSSL, not
 // on the JavaScript heap) and the Buffers they were made from are zero-filled; plaintext Buffers are
 // zero-filled after each seal and open. That is best effort, and docs/token-cache.md says so.
+//
+// It is not JOSE, so it is not behind src/jose/'s providers: the envelope is this library's own
+// format over node:crypto's AES-256-GCM, HMAC-SHA-256 and SHA-256 primitives, which every Node.js
+// release this library supports implements, and there is no standard library to move it to.
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, createSecretKey, randomBytes, type KeyObject } from 'node:crypto';
 
