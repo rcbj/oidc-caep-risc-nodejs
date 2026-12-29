@@ -87,7 +87,8 @@ export interface SignalsReceiverOptions {
    * The event types that remove the matching sessions' cached tokens from `relyingParty`'s store,
    * through the store, so every process that shares it sees the removal. Default
    * {@link DEFAULT_TOKEN_REMOVING_EVENTS}: every ending event, and CAEP credential-change and
-   * token-claims-change and RISC identifier-changed. An ending event always removes them too.
+   * token-claims-change. An ending event always removes them too. RISC identifier-changed is opt-in:
+   * add it here and to `eventsRequested`, which does not ask for it by default.
    */
   removeTokensOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */

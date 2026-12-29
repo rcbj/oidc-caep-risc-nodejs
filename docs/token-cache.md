@@ -92,9 +92,21 @@ With a `SignalsReceiver` given `relyingParty`, these events remove the matching 
 |---|---|---|
 | CAEP `session-revoked` | the one started from the named provider session (`sid`), else every session of the person | yes |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person | yes |
-| CAEP `credential-change`, `token-claims-change`; RISC `identifier-changed` | every session of the person | no: the tokens go, the next `accessToken` asks for a new sign-in |
+| CAEP `credential-change`, `token-claims-change` | every session of the person | no: the tokens go, the next `accessToken` asks for a new sign-in |
+| RISC `identifier-changed`, **opt-in only** | every session of the person | no |
 
-`removeTokensOn` replaces the second list; `endOn` the first. An ending event still removes the tokens when `onEndSessions` throws. `identifier-changed` is now among the events the receiver asks for. With no receiver, nothing here changes.
+`removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`: the first two rows' events) replaces the token-removing list; `endOn` the ending one. An ending event still removes the tokens when `onEndSessions` throws. With no receiver, nothing here changes.
+
+**RISC `identifier-changed` is off by default**: the receiver does not request it (`DEFAULT_EVENTS_REQUESTED` is unchanged) and does not remove tokens on it. To opt in, request it and add it to `removeTokensOn`:
+
+```ts
+new SignalsReceiver({
+  // ...
+  relyingParty: rp,
+  eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
+  removeTokensOn: [...DEFAULT_TOKEN_REMOVING_EVENTS, EVENT.identifierChanged],
+});
+```
 
 ## Redaction
 

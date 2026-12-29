@@ -9,7 +9,7 @@ import { after, before, describe, it } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
 import {
-  EVENT, MemorySessionIndex, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, SignalsReceiver, StaticCacheKeyProvider, subjectOf,
+  DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, MemorySessionIndex, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, SignalsReceiver, StaticCacheKeyProvider, subjectOf,
   type SignalEvent,
 } from '../src/index.ts';
 import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
@@ -77,6 +77,15 @@ async function startTransmitter(): Promise<Stub> {
         };
         streams.push(stream);
         return out(201, stream);
+      }
+      if (url.pathname === '/ssf/stream' && req.method === 'PATCH') {
+        // SSF 1.0 section 8.1.1.3: the receiver asks an existing stream for event types it lacks.
+        const body = JSON.parse(text) as { stream_id: string; events_requested: string[] };
+        const stream = streams.find((one) => one.stream_id === body.stream_id);
+        if (!stream) return out(404, { error: 'not_found' });
+        stream.events_requested = body.events_requested;
+        stream.events_delivered = body.events_requested;
+        return out(200, stream);
       }
       if (url.pathname === '/ssf/verify') return out(204);
       if (url.pathname.startsWith('/ssf/poll/')) {
@@ -372,7 +381,14 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     session('L-b1', 'bob', 'IDP-B1'), session('L-c1', 'carol', 'IDP-C1'),
   ];
   const userOf = (person: string) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${person}` });
-  const cases: Array<{ name: string; type: string; subId: () => object; removed: string[]; ended: boolean }> = [
+  const optInIdentifierChanged = {
+    eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
+    removeTokensOn: [...DEFAULT_TOKEN_REMOVING_EVENTS, EVENT.identifierChanged],
+  };
+  const cases: Array<{
+    name: string; type: string; subId: () => object; removed: string[]; ended: boolean;
+    options?: { eventsRequested: string[]; removeTokensOn: string[] }; requests?: boolean;
+  }> = [
     { name: 'CAEP session-revoked naming a provider session', type: EVENT.sessionRevoked,
       subId: () => ({ format: 'complex', user: userOf('alice'), session: { format: 'opaque', id: 'IDP-A1' } }), removed: ['L-a1'], ended: true },
     { name: 'CAEP session-revoked naming only the person', type: EVENT.sessionRevoked, subId: () => userOf('alice'), removed: ['L-a1', 'L-a2'], ended: true },
@@ -382,7 +398,12 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     { name: 'RISC account-disabled, by email', type: EVENT.accountDisabled, subId: () => ({ format: 'email', email: 'Carol@example.com' }), removed: ['L-c1'], ended: true },
     { name: 'RISC account-purged', type: EVENT.accountPurged, subId: () => userOf('alice'), removed: ['L-a1', 'L-a2'], ended: true },
     { name: 'RISC credential-compromise', type: EVENT.credentialCompromise, subId: () => userOf('carol'), removed: ['L-c1'], ended: true },
-    { name: 'RISC identifier-changed', type: EVENT.identifierChanged, subId: () => ({ format: 'email', email: 'bob@example.com' }), removed: ['L-b1'], ended: false },
+    // The stub keeps one stream for the whole suite, so the default case must stay BEFORE the opt-in
+    // one: once a receiver has asked for identifier-changed, the stream carries it.
+    { name: 'RISC identifier-changed by default (not requested; even when delivered)', type: EVENT.identifierChanged,
+      subId: () => ({ format: 'email', email: 'bob@example.com' }), removed: [], ended: false, requests: false },
+    { name: 'RISC identifier-changed, opted in (requested, and in removeTokensOn)', type: EVENT.identifierChanged,
+      subId: () => ({ format: 'email', email: 'bob@example.com' }), removed: ['L-b1'], ended: false, options: optInIdentifierChanged, requests: true },
     { name: 'CAEP assurance-level-change (removes nothing)', type: EVENT.assuranceLevelChange, subId: () => userOf('alice'), removed: [], ended: false },
   ];
 
@@ -401,9 +422,13 @@ describe('Shared Signals events remove cached tokens through the store', { concu
         onEndSessions: (ids) => { ended.push(ids); },
         pollIntervalMs: 60_000,
         log: { info() {}, warn() {}, error() {} },
+        ...(one.options ?? {}),
       });
       await receiver.start();
       receiver.stop();
+      if (one.requests !== undefined) {
+        assert.equal((receiver.stream?.events_requested ?? []).includes(EVENT.identifierChanged), one.requests, 'identifier-changed requested');
+      }
       for (const person of people) {
         await there.storeSession(person.localId, {
           subject: person.person, issuer: provider.url, idToken: `id-${person.localId}`, claims: { sub: person.person, sid: person.idpSession },
@@ -422,6 +447,21 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       assert.deepEqual(ended, one.ended ? [one.removed] : []);
     });
   }
+
+  it('the default requested and token-removing events are pinned; identifier-changed is in neither', () => {
+    // The requested list is the one the release before the token cache asked for, exactly.
+    assert.deepEqual([...DEFAULT_EVENTS_REQUESTED], [
+      EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
+      EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
+      EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+    ]);
+    assert.deepEqual([...DEFAULT_ENDING_EVENTS], [
+      EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
+    ]);
+    assert.deepEqual([...DEFAULT_TOKEN_REMOVING_EVENTS], [...DEFAULT_ENDING_EVENTS, EVENT.credentialChange, EVENT.tokenClaimsChange]);
+    assert.ok(!DEFAULT_EVENTS_REQUESTED.includes(EVENT.identifierChanged));
+    assert.ok(!DEFAULT_TOKEN_REMOVING_EVENTS.includes(EVENT.identifierChanged));
+  });
 
   it('an ending event whose onEndSessions throws still removes the tokens', async () => {
     const rp = await RelyingParty.create(providerConfig(provider));

@@ -22,7 +22,20 @@ Anything else is delivered to `on` and left in place. `credential-change` is rec
 
 Pass `endOn` to choose a different set. The URIs are on `EVENT` in [the reference](../README.md).
 
-With `relyingParty` set, the matching sessions' cached tokens are also removed, through the token store, so every process sharing it sees the removal: for every ending event (even when `onEndSessions` throws), and for CAEP `credential-change`, `token-claims-change` and RISC `identifier-changed`, which do not end the application's session but leave it with no tokens until the person signs in again. `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`) chooses that set. See [The token cache](../../../docs/token-cache.md).
+With `relyingParty` set, the matching sessions' cached tokens are also removed, through the token store, so every process sharing it sees the removal: for every ending event (even when `onEndSessions` throws), and for CAEP `credential-change` and `token-claims-change`, which do not end the application's session but leave it with no tokens until the person signs in again. `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`) chooses that set.
+
+RISC `identifier-changed` is opt-in: the receiver does not ask for it by default. To remove a person's cached tokens when their identifier changes, request it and add it to `removeTokensOn`:
+
+```ts
+import { DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, SignalsReceiver } from 'oidc-caep-risc-nodejs';
+
+const receiver = new SignalsReceiver({
+  // ...
+  relyingParty: rp,
+  eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
+  removeTokensOn: [...DEFAULT_TOKEN_REMOVING_EVENTS, EVENT.identifierChanged],
+});
+``` See [The token cache](../../../docs/token-cache.md).
 
 ## Authentication
 
