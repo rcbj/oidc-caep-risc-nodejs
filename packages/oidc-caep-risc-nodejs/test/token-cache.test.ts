@@ -263,6 +263,24 @@ describe('the token cache', { concurrency: 1 }, () => {
       }
     });
 
+    it('an envelope that is not canonical base64url is malformed, and deleted', async () => {
+      const rows = new Map<string, string>();
+      const { provider, index } = keys('k1');
+      const rp = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: provider });
+      const slot = (x: string) => hashedSlot(x, index);
+      for (const [session, change] of [
+        ['padded', (e: { ct: string; nonce: string }) => ({ ...e, ct: `${e.ct}=` })],
+        ['stray-character', (e: { ct: string; nonce: string }) => ({ ...e, nonce: `${e.nonce.slice(0, 4)}.${e.nonce.slice(4)}` })],
+        ['standard-alphabet', (e: { ct: string; nonce: string }) => ({ ...e, ct: `${e.ct}+` })],
+      ] as const) {
+        await signIn(rp, {}, { session });
+        const entry = JSON.parse(rows.get(slot(session))!) as { ct: string; nonce: string };
+        rows.set(slot(session), JSON.stringify(change(entry)));
+        assert.equal(await rp.sessionTokens(session), undefined, session);
+        assert.ok(!rows.has(slot(session)), `${session}: deleted`);
+      }
+    });
+
     it('refuses a key that is not 32 bytes', () => {
       assert.throws(() => new StaticCacheKeyProvider({ k: randomBytes(16) }, 'k', randomBytes(32)), /32 bytes/);
       assert.throws(() => new StaticCacheKeyProvider({ k: randomBytes(32) }, 'k', randomBytes(31)), /32 bytes/);
@@ -403,7 +421,7 @@ describe('the token cache', { concurrency: 1 }, () => {
         ]),
       ];
       const secrets = [
-        ...secretsOf(login), SECRET, bytes.k1!.toString('base64'), bytes.k1!.toString('hex'), index.toString('hex'),
+        ...secretsOf(login), SECRET, 'redact-me', bytes.k1!.toString('base64'), bytes.k1!.toString('hex'), index.toString('hex'),
         bytes.k1!.toString('base64url'),
       ];
       for (const text of [...shown, ...lines]) for (const secret of secrets) assert.ok(!text.includes(secret), `leaked in: ${text.slice(0, 120)}`);
@@ -420,6 +438,13 @@ describe('the token cache', { concurrency: 1 }, () => {
       assert.equal(persisted.session, 'redact-me');
       assert.equal((JSON.parse(JSON.stringify(token)) as { accessToken: string }).accessToken, token.accessToken);
       assert.equal(JSON.stringify(tokens), JSON.stringify({ ...tokens }));
+      // The configuration the application passed is its own object, untouched.
+      const given = config(stub);
+      const keysBefore = Reflect.ownKeys(given);
+      const built = await RelyingParty.create(given);
+      assert.deepEqual(Reflect.ownKeys(given), keysBefore, 'no member added to the caller\'s configuration');
+      assert.equal(JSON.parse(JSON.stringify(given)).clientSecret, SECRET, 'its JSON is what it was');
+      assert.ok(!JSON.stringify(built.config).includes(SECRET), 'the relying party\'s own copy is redacted');
       // An error about a missing session names no session id or token.
       const err = await rp.accessToken('no-such-session-id-9f2').catch((e: Error) => e);
       assert.ok(!String((err as Error).message).includes('no-such-session-id-9f2'));

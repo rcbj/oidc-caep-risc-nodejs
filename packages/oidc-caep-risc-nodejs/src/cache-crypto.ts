@@ -160,6 +160,17 @@ export class StaticCacheKeyProvider implements CacheKeyProvider {
   }
 }
 
+/**
+ * Strict base64url: only the alphabet, no padding, and the canonical encoding of the bytes it
+ * decodes to. Buffer.from() is lenient (it skips characters it does not know and accepts padding),
+ * so without this two different strings could open as the same entry. `undefined` means malformed.
+ */
+export function strictBase64url(text: string): Buffer | undefined {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes : undefined;
+}
+
 function lengthPrefixed(parts: string[]): Buffer {
   const chunks: Buffer[] = [];
   for (const part of parts) {
@@ -214,9 +225,9 @@ export function open(entry: SealedEntry, key: CacheKeyMaterial, namespace: strin
   const material = secret(key, 'the cache key');
   let plain: Buffer | undefined;
   try {
-    const nonce = Buffer.from(entry.nonce, 'base64url');
-    const sealed = Buffer.from(entry.ct, 'base64url');
-    if (nonce.length !== NONCE_BYTES || sealed.length < TAG_BYTES) return undefined;
+    const nonce = strictBase64url(entry.nonce);
+    const sealed = strictBase64url(entry.ct);
+    if (!nonce || !sealed || nonce.length !== NONCE_BYTES || sealed.length < TAG_BYTES) return undefined;
     const decipher = createDecipheriv('aes-256-gcm', material, nonce, { authTagLength: TAG_BYTES });
     decipher.setAAD(entryAad(namespace, slot, entry.kid));
     decipher.setAuthTag(sealed.subarray(sealed.length - TAG_BYTES));
@@ -232,7 +243,8 @@ export function open(entry: SealedEntry, key: CacheKeyMaterial, namespace: strin
   }
 }
 
-const TOKEN_MEMBERS = new Set(['accessToken', 'refreshToken', 'idToken', 'access_token', 'refresh_token', 'id_token']);
+// `session` is the application's own session id: printed nowhere either.
+const TOKEN_MEMBERS = new Set(['accessToken', 'refreshToken', 'idToken', 'access_token', 'refresh_token', 'id_token', 'session']);
 const SECRET_MEMBERS = new Set(['clientSecret', 'privateKeyPem', 'dpopKeyPem', 'encryptionKeys']);
 
 function redact<T extends object>(target: T, name: string, members: Set<string>, json: boolean): T {
