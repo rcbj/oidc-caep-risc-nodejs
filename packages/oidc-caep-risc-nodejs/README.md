@@ -154,7 +154,7 @@ The default is on. `signals: false` turns CAEP and RISC off, drops `ssf.read` an
 
 ## Errors
 
-Every failure is an `OidcError`. `code` is `config`, `discovery`, `protocol`, `validation`, `signature`, or `ssf`. A provider error also sets `oauthError` to the `error` code it sent.
+Every failure is an `OidcError`. `code` is `config`, `discovery`, `protocol`, `validation`, `signature`, `decryption`, `ssf`, or `cache_key_unavailable` (the token cache's key provider failed, or a session is under a key this process does not have; the session is kept). A provider error also sets `oauthError` to the `error` code it sent.
 
 ```sh
 npx oidc-caep-risc-nodejs check --config oidc.json

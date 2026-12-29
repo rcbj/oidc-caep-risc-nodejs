@@ -54,7 +54,8 @@ function newVersion(): string {
 function nextVersion(previous: string): string {
   const dot = previous.lastIndexOf('.');
   const count = dot > 0 ? Number(previous.slice(dot + 1)) : Number.NaN;
-  if (!Number.isSafeInteger(count)) return newVersion();
+  // A count at the integer limit starts a new generation rather than lose precision.
+  if (!Number.isSafeInteger(count) || count >= Number.MAX_SAFE_INTEGER) return newVersion();
   return `${previous.slice(0, dot)}.${count + 1}`;
 }
 
@@ -66,7 +67,7 @@ async function fromProvider<T>(what: string, call: () => T | Promise<T>): Promis
   try {
     return await call();
   } catch (err) {
-    throw new OidcError('config', `the cache key provider failed (${what}); the session is kept`, { cause: err });
+    throw new OidcError('cache_key_unavailable', `the cache key provider failed (${what}); the session is kept`, { cause: err });
   }
 }
 
@@ -191,7 +192,7 @@ export class SessionCache {
       try {
         value = open(raw, key, this.#namespace, slot) as Partial<Inner> | undefined;
       } catch (err) {
-        throw new OidcError('config', 'the cache key provider returned a key that is not 32 bytes; the session is kept', { cause: err });
+        throw new OidcError('cache_key_unavailable', 'the cache key provider returned a key that is not 32 bytes; the session is kept', { cause: err });
       }
       if (!value || !value.tokens || typeof value.createdAt !== 'number' || typeof value.lastUsedAt !== 'number') return 'bad';
       return { inner: value as Inner };

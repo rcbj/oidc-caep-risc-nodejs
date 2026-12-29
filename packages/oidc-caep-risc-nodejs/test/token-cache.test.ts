@@ -237,7 +237,7 @@ describe('the token cache', { concurrency: 1 }, () => {
       const rp = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: flaky });
       const { login } = await signIn(rp, {}, { session: 'kms-outage' });
       const err = await rp.accessToken('kms-outage').then(() => undefined, (e: Error) => e);
-      assert.ok(err instanceof OidcError && /cache key provider failed/.test(err.message), String(err));
+      assert.ok(err instanceof OidcError && err.code === 'cache_key_unavailable' && /cache key provider failed/.test(err.message), String(err));
       assert.ok(!err.message.includes('secret-detail-123'));
       assert.ok(rows.has(hashedSlot('kms-outage', index)), 'the entry survived the outage');
       assert.equal((await rp.accessToken('kms-outage')).accessToken, login.accessToken);

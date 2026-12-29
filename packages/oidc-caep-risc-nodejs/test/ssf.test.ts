@@ -688,6 +688,133 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.equal(await rp.sessionTokens('untracked-1'), undefined, 'nothing cached that a revocation could not find');
   });
 
+  it('a removal that keeps failing is left unacknowledged for the retry window, then refused and retried from the bounded list', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let broken = true;
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && broken) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+    let clock = 1_000_000;
+    const errors: string[] = [];
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push(ids); },
+      pollIntervalMs: 60_000,
+      retryListSize: 1,
+      now: () => clock,
+      log: { info() {}, warn() {}, error(line: string) { errors.push(line); } },
+    });
+    await receiver.start();
+    receiver.stop();
+    const kim = session('L-k1', 'kim', 'IDP-K1');
+    const lee = session('L-l1', 'lee', 'IDP-L1');
+    for (const s of [kim, lee]) {
+      await rp.storeSession(s.localId, cachedFor(s, s.localId));
+      await receiver.track(s);
+    }
+    const first = deliver(stub, EVENT.accountDisabled, userOf('kim'));
+    const second = deliver(stub, EVENT.accountDisabled, userOf('lee'));
+    for (let poll = 0; poll < 8; poll++) {
+      await receiver.pollOnce();
+      clock += 60_000; // eight minutes in all: inside the window
+    }
+    for (const jti of [first, second]) {
+      assert.ok(!stub.acked.includes(jti), 'not acknowledged, however often delivered');
+      assert.ok(!(jti in stub.errs), 'not refused inside the window');
+      assert.ok(stub.queue.has(jti));
+    }
+    assert.deepEqual(errors, []);
+    clock += 900_000;
+    await receiver.pollOnce(); // past the window: both are refused and listed
+    await receiver.pollOnce(); // the refusals reach the transmitter
+    for (const jti of [first, second]) {
+      assert.ok(jti in stub.errs, 'refused after the window');
+      assert.ok(!stub.acked.includes(jti));
+    }
+    assert.equal(errors.filter((line) => /retry window/.test(line)).length, 2, 'one line per SET');
+    assert.equal(errors.filter((line) => /retry list is full/.test(line)).length, 1, 'the bound dropped the oldest, and said so');
+    assert.ok(errors.every((line) => !/L-|kim|lee|IDP-/.test(line)), 'the lines name nobody');
+    broken = false;
+    await receiver.pollOnce(); // the list is applied at the start of the poll
+    assert.equal(await rp.sessionTokens(lee.localId), undefined, 'the listed event was applied on recovery');
+    assert.ok(await rp.sessionTokens(kim.localId), 'the dropped one was not');
+    assert.deepEqual(ended, [['L-l1']]);
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-l1']], 'it left the list when it succeeded');
+    assert.equal(errors.length, 3, 'nothing more was logged');
+  });
+
+  it('a live session the default index drops has its token removal retried until it succeeds', async () => {
+    const calls: string[] = [];
+    let failures = 1;
+    const relyingParty = {
+      removeSession: async (id: string) => {
+        calls.push(id);
+        if (failures-- > 0) throw new Error('the store is unavailable');
+      },
+    };
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: relyingParty as never,
+      addSubjects: false,
+      onEndSessions: () => {},
+      pollIntervalMs: 60_000,
+      sessionIndexSize: 1,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.track(session('L-m1', 'mia', 'IDP-M1'));
+    await receiver.track(session('L-m2', 'mia', 'IDP-M2')); // drops L-m1, whose removal fails
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ['L-m1']);
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce();
+    assert.deepEqual(calls, ['L-m1', 'L-m1'], 'tried again, and it succeeded');
+    await receiver.pollOnce();
+    assert.deepEqual(calls, ['L-m1', 'L-m1'], 'and then left the list');
+  });
+
+  it('complete() untracks a session it added when the cache write fails, and only one it added', async () => {
+    let failWrites = false;
+    class FailingWrites extends SharedMapStore {
+      override async set(slot: string, value: StoredSession): Promise<void> {
+        if (failWrites) throw new Error('the store is unavailable');
+        return super.set(slot, value);
+      }
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (failWrites) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    const rp = await RelyingParty.create(providerConfig(provider, { signals: false }), { tokenStore: new FailingWrites(new Map()), cacheKeyProvider: keys });
+    const untracked: Array<[string, unknown]> = [];
+    const receiverAdding = (added: boolean) => ({
+      track: () => added,
+      untrack: (id: string, options?: unknown) => { untracked.push([id, options]); },
+    });
+    const signInWith = async (sessionId: string, receiver: ReturnType<typeof receiverAdding>) => {
+      const request = await rp.authorize();
+      const location = (await fetch(request.url, { redirect: 'manual' })).headers.get('location')!;
+      return rp.complete(new URL(location).searchParams, request, { session: sessionId, receiver });
+    };
+    failWrites = true;
+    await assert.rejects(signInWith('new-1', receiverAdding(true)), /unavailable/);
+    assert.deepEqual(untracked, [['new-1', { removeTokens: false }]], 'the row this call added is gone');
+    await assert.rejects(signInWith('existing-1', receiverAdding(false)), /unavailable/);
+    assert.deepEqual(untracked, [['new-1', { removeTokens: false }]], 'a session followed already stays followed');
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

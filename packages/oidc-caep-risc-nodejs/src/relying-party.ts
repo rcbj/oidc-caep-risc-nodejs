@@ -96,7 +96,11 @@ export interface CompleteOptions {
    * tracked BEFORE its tokens are cached, and a track() that fails fails the sign-in with nothing
    * cached, so there is never a cached session a revocation cannot find.
    */
-  receiver?: { track(session: TrackedSession): unknown };
+  receiver?: {
+    /** Answers true when this call added the session (as {@link SignalsReceiver.track} does). */
+    track(session: TrackedSession): unknown;
+    untrack?(localId: string, options?: { removeTokens?: boolean }): unknown;
+  };
   /** When the application's session ends anyway, for the receiver's index. */
   sessionExpiresAt?: Date;
 }
@@ -476,8 +480,21 @@ export class RelyingParty {
     }
     const login = loginFrom(tokens, claims);
     const session = options.session ?? randomToken();
-    if (options.receiver) await options.receiver.track(trackedFromLogin(session, login, options.sessionExpiresAt));
-    await this.#cache.write(session, cachedFrom(login));
+    const added = options.receiver ? await options.receiver.track(trackedFromLogin(session, login, options.sessionExpiresAt)) : false;
+    try {
+      await this.#cache.write(session, cachedFrom(login));
+    } catch (err) {
+      // Forget the session only if this call added it: one the receiver followed already (a sign-in
+      // under the application's existing id) stays followed. Its tokens were never written.
+      if (added === true) {
+        try {
+          await options.receiver?.untrack?.(session, { removeTokens: false });
+        } catch {
+          // The write's failure is the one to report; the row left behind names no cached tokens.
+        }
+      }
+      throw err;
+    }
     return redactTokens({ ...login, session }, 'OidcLogin');
   }
 
@@ -531,7 +548,7 @@ export class RelyingParty {
       const found = await this.#cache.peek(session);
       if (found.kind === 'absent') return true;
       if (found.kind === 'unknown-key') {
-        throw new OidcError('config', 'the cached session is under a cache key this process does not have; try again later');
+        throw new OidcError('cache_key_unavailable', 'the cached session is under a cache key this process does not have; try again later');
       }
       if (found.read.tokens.subject !== subject) return false;
       const flight = this.#renewing.get(session);

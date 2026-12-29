@@ -10,8 +10,10 @@
  * - `decryption`: an encrypted (JWE) token could not be decrypted, or uses an algorithm this client refuses.
  *   Every failure to decrypt carries the one message `the JWE could not be decrypted`.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
+ * - `cache_key_unavailable`: the token cache's key provider failed, or a cached session is under a
+ *   key this process does not have. The session is kept; try again later.
  */
-export type OidcErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'decryption' | 'ssf';
+export type OidcErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'decryption' | 'ssf' | 'cache_key_unavailable';
 
 /** Every failure this module reports is one of these. */
 export class OidcError extends Error {
