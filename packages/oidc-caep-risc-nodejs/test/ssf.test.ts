@@ -815,6 +815,82 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.deepEqual(untracked, [['new-1', { removeTokens: false }]], 'a session followed already stays followed');
   });
 
+  it('when onEndSessions throws, the tokens and index rows are removed first, the SET is acknowledged, and one line is logged', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const index = new MemorySessionIndex();
+    const errors: string[] = [];
+    let seen: { rows: string[]; tokens: unknown } | undefined;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      sessionIndex: index,
+      addSubjects: false,
+      onEndSessions: async () => {
+        seen = { rows: index.byPerson('olga'), tokens: await rp.sessionTokens('L-o1') };
+        throw new Error('the application failed');
+      },
+      pollIntervalMs: 60_000,
+      log: { info() {}, warn() {}, error(line: string) { errors.push(line); } },
+    });
+    await receiver.start();
+    receiver.stop();
+    const olga = session('L-o1', 'olga', 'IDP-O1');
+    await rp.storeSession(olga.localId, cachedFor(olga, 'o1'));
+    await receiver.track(olga);
+    const jti = deliver(stub, EVENT.accountDisabled, userOf('olga'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.deepEqual(seen, { rows: [], tokens: undefined }, 'the library had removed both before the callback ran');
+    assert.ok(stub.acked.includes(jti), 'acknowledged');
+    assert.ok(!(jti in stub.errs));
+    assert.equal(errors.length, 1, 'one line');
+    assert.ok(!/L-o1|olga|IDP-O1|application failed/.test(errors[0]!), 'a fixed text');
+  });
+
+  it('an event re-applied from the retry list leaves a session signed in after the event was issued', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let broken = true;
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && broken) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+    let clock = Date.now();
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push(ids); },
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    const old = session('L-n1', 'nina', 'IDP-N1');
+    await rp.storeSession(old.localId, cachedFor(old, 'n1'));
+    await receiver.track(old);
+    deliver(stub, EVENT.accountDisabled, userOf('nina'));
+    await receiver.pollOnce(); // fails: inside the window
+    clock += 900_000;
+    await receiver.pollOnce(); // refused and retry-listed
+    clock += 60_000;
+    const later = session('L-n2', 'nina', 'IDP-N2'); // signed in after the event's iat
+    await rp.storeSession(later.localId, cachedFor(later, 'n2'));
+    await receiver.track(later);
+    broken = false;
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(old.localId), undefined, 'the session the event was about is removed');
+    assert.ok(await rp.sessionTokens(later.localId), 'the later sign-in survives');
+    assert.deepEqual(ended, [['L-n1']]);
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

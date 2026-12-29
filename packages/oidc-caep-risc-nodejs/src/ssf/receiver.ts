@@ -158,7 +158,7 @@ type SetPayload = Record<string, unknown>;
 
 /** Work the receiver applies again at the start of every poll until it succeeds. */
 type RetryItem =
-  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string> }
+  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined }
   | { kind: 'evicted'; localId: string };
 
 export class SignalsReceiver {
@@ -266,7 +266,8 @@ export class SignalsReceiver {
    * Remembers a local session after a sign-in, and tells the transmitter about the person once.
    * Answers true when this call added the session, false when it was followed already.
    */
-  async track(session: TrackedSession): Promise<boolean> {
+  async track(given: TrackedSession): Promise<boolean> {
+    const session: TrackedSession = given.createdAt ? given : { ...given, createdAt: new Date(this.#options.now()) };
     const previous = this.#followed.get(session.localId);
     const known = !!previous || !!(await this.#index.get?.(session.localId));
     this.#followed.set(session.localId, session);
@@ -566,7 +567,7 @@ export class SignalsReceiver {
     this.#failing.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the event could not be applied; it is held for retry' };
     this.#options.log.error('ssf: a SET could not be applied within the retry window; it was refused and its events are held for retry');
-    this.#enqueue({ kind: 'event', jti, payload, done });
+    this.#enqueue({ kind: 'event', jti, payload, done, iat: typeof payload.iat === 'number' ? payload.iat : undefined });
   }
 
   #enqueue(item: RetryItem): void {
@@ -587,7 +588,8 @@ export class SignalsReceiver {
       try {
         if (item.kind === 'evicted') await this.#options.relyingParty?.removeSession(item.localId);
         else {
-          await this.#apply(item.jti, item.payload, item.done);
+          // Re-applied later: only sessions that existed when the event was issued are its sessions.
+          await this.#apply(item.jti, item.payload, item.done, item.iat);
           this.#remember(item.jti);
         }
       } catch {
@@ -624,9 +626,10 @@ export class SignalsReceiver {
 
   /**
    * Applies a verified SET's events. `done` names the events already applied (by an earlier attempt);
-   * they are skipped, so a retry does not run a handler twice.
+   * they are skipped, so a retry does not run a handler twice. With `iat` (a re-application from the
+   * retry list), a session created after it is not one the event is about, and is left alone.
    */
-  async #apply(jti: string, payload: SetPayload, done: Set<string>): Promise<void> {
+  async #apply(jti: string, payload: SetPayload, done: Set<string>, iat?: number): Promise<void> {
     const events = payload.events as Record<string, Record<string, unknown>>;
     for (const [type, body] of Object.entries(events)) {
       if (done.has(type)) continue;
@@ -638,6 +641,7 @@ export class SignalsReceiver {
         // The index could not answer (a store or key error): not "no sessions". Try again later.
         throw new RetryLater(`the session index could not be read: ${(err as Error).message}`, { cause: err });
       }
+      if (iat !== undefined && sessions.length) sessions = await this.#createdBy(sessions, iat);
       const ends = this.#options.endOn.includes(type) && sessions.length > 0;
       const removesTokens = sessions.length > 0 && (ends || this.#options.removeTokensOn.includes(type));
       const event: SignalEvent = {
@@ -666,25 +670,30 @@ export class SignalsReceiver {
       event.sessions = live;
       if (ends && !live.length) event.ended = false;
       if (event.ended) {
-        try {
-          await this.#options.onEndSessions(live, event);
-        } catch (err) {
-          this.#options.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const id of live) {
-            const gone = this.#followed.get(id);
-            this.#followed.delete(id);
+        // The library's own removals come first: the index rows go before the application is told,
+        // so its callback failing cannot leave them. A failure of THESE is retried like a token
+        // removal; a failure of the application's callback is logged and the SET acknowledged.
+        for (const id of live) {
+          const gone = this.#followed.get(id);
+          try {
             await this.#index.remove(id);
-            if (gone) {
-              try {
-                await this.#reconcile(gone);
-              } catch (err) {
-                this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
-              }
+          } catch (err) {
+            throw new RetryLater(`removing a session index row failed: ${(err as Error).message}`, { cause: err });
+          }
+          this.#followed.delete(id);
+          if (gone) {
+            try {
+              await this.#reconcile(gone);
+            } catch (err) {
+              this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
             }
           }
+        }
+        try {
+          await this.#options.onEndSessions(live, event);
+        } catch {
+          this.#options.log.error('ssf: the application\'s onEndSessions threw; the cached tokens and index rows were removed and the SET is acknowledged');
+          event.ended = false;
         }
       }
       for (const handler of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
@@ -696,6 +705,19 @@ export class SignalsReceiver {
       }
       done.add(type);
     }
+  }
+
+  /**
+   * The sessions among `ids` created at or before `iat` (seconds, as a SET carries it: a session of
+   * the same second counts); one whose creation is unknown counts too.
+   */
+  async #createdBy(ids: string[], iat: number): Promise<string[]> {
+    const out: string[] = [];
+    for (const id of ids) {
+      const created = (this.#followed.get(id) ?? (await this.#index.get?.(id)))?.createdAt;
+      if (!created || Math.floor(created.getTime() / 1000) <= iat) out.push(id);
+    }
+    return out;
   }
 
   #remember(jti: string): void {

@@ -18,6 +18,11 @@ export interface TrackedSession {
   idpSession?: string | undefined;
   /** When the application's session ends anyway; the index forgets it then. */
   expiresAt?: Date | undefined;
+  /**
+   * When the session was tracked; the receiver stamps it. An event re-applied from the retry list
+   * removes only sessions created at or before the event's `iat`.
+   */
+  createdAt?: Date | undefined;
 }
 
 /**
@@ -130,10 +135,14 @@ export class MemorySessionIndex implements SessionIndex {
     const key = this.#keys.byId(row.sealed.kid);
     if (!key) return undefined;
     const value = open(row.sealed, key, INDEX_NAMESPACE, slot) as
-      (Omit<TrackedSession, 'expiresAt'> & { expiresAt?: number }) | undefined;
+      (Omit<TrackedSession, 'expiresAt' | 'createdAt'> & { expiresAt?: number; createdAt?: number }) | undefined;
     if (!value) return undefined;
-    const { expiresAt, ...rest } = value;
-    return { ...rest, ...(expiresAt !== undefined ? { expiresAt: new Date(expiresAt) } : {}) };
+    const { expiresAt, createdAt, ...rest } = value;
+    return {
+      ...rest,
+      ...(expiresAt !== undefined ? { expiresAt: new Date(expiresAt) } : {}),
+      ...(createdAt !== undefined ? { createdAt: new Date(createdAt) } : {}),
+    };
   }
 
   add(session: TrackedSession): void {
@@ -149,6 +158,7 @@ export class MemorySessionIndex implements SessionIndex {
       ...(email !== undefined ? { email } : {}),
       ...(session.idpSession !== undefined ? { idpSession: session.idpSession } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(session.createdAt ? { createdAt: session.createdAt.getTime() } : {}),
     };
     this.#rows.delete(slot);
     this.#rows.set(slot, {
