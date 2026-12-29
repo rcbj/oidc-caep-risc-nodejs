@@ -891,6 +891,55 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.deepEqual(ended, [['L-n1']]);
   });
 
+  for (const skew of [undefined, 0] as const) {
+    it(`a re-applied event ends sessions created within retryClockSkewMs of its iat (${skew === undefined ? 'default 60 s' : 'off'})`, async () => {
+      const rows = new Map<string, string>();
+      const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+      let broken = true;
+      class Broken extends SharedMapStore {
+        override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+          if (next === null && broken) throw new Error('the store is unavailable');
+          return super.compareAndSet(slot, expected, next);
+        }
+      }
+      const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+      let clock = Date.now();
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url,
+        headers: () => ({ authorization: 'Bearer app-token' }),
+        relyingParty: rp,
+        addSubjects: false,
+        onEndSessions: () => {},
+        pollIntervalMs: 60_000,
+        ...(skew !== undefined ? { retryClockSkewMs: skew } : {}),
+        now: () => clock,
+        log: { info() {}, warn() {}, error() {} },
+      });
+      await receiver.start();
+      receiver.stop();
+      const old = session('L-p0', 'pat', 'IDP-P0');
+      await rp.storeSession(old.localId, cachedFor(old, 'p0'));
+      await receiver.track(old);
+      const iatMs = Math.floor(Date.now() / 1000) * 1000;
+      deliver(stub, EVENT.accountDisabled, userOf('pat'));
+      await receiver.pollOnce();
+      clock += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      const soon = { ...session('L-p30', 'pat', 'IDP-P30'), createdAt: new Date(iatMs + 30_000) };
+      const late = { ...session('L-p90', 'pat', 'IDP-P90'), createdAt: new Date(iatMs + 90_000) };
+      for (const s of [soon, late]) {
+        await rp.storeSession(s.localId, cachedFor(s, s.localId));
+        await receiver.track(s);
+      }
+      broken = false;
+      await receiver.pollOnce();
+      assert.equal(await rp.sessionTokens(old.localId), undefined, 'the session from before the event is ended');
+      if (skew === undefined) assert.equal(await rp.sessionTokens(soon.localId), undefined, '30 s after the iat: inside the tolerance, ended');
+      else assert.ok(await rp.sessionTokens(soon.localId), 'with the tolerance off, 30 s after the iat survives');
+      assert.ok(await rp.sessionTokens(late.localId), '90 s after the iat survives');
+    });
+  }
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

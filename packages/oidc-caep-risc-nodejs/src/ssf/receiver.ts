@@ -117,6 +117,13 @@ export interface SignalsReceiverOptions {
   retryListSize?: number;
   /** The default session index's size bound. Default 100000. */
   sessionIndexSize?: number;
+  /**
+   * How long after a SET's `iat` a session may have been created and still be ended when the event is
+   * re-applied from the retry list, in milliseconds. Transmitter and client clocks can differ, and
+   * signing a re-sign-in out once more is the safer error than missing a revocation. Default 60000;
+   * `0` turns the tolerance off.
+   */
+  retryClockSkewMs?: number;
   /** The clock, in milliseconds. Default Date.now. */
   now?: () => number;
   /** Where the receiver logs. Default console. */
@@ -170,6 +177,7 @@ export class SignalsReceiver {
     maxEvents: number;
     retryWindowMs: number;
     retryListSize: number;
+    retryClockSkewMs: number;
     now: () => number;
     log: Pick<Console, 'info' | 'warn' | 'error'>;
     transmitter: string;
@@ -218,6 +226,7 @@ export class SignalsReceiver {
       maxEvents: 50,
       retryWindowMs: 900_000,
       retryListSize: 10_000,
+      retryClockSkewMs: 60_000,
       now: Date.now,
       log: console,
       ...rest,
@@ -708,14 +717,15 @@ export class SignalsReceiver {
   }
 
   /**
-   * The sessions among `ids` created at or before `iat` (seconds, as a SET carries it: a session of
-   * the same second counts); one whose creation is unknown counts too.
+   * The sessions among `ids` created no later than `iat` (seconds, as a SET carries it; the same
+   * second counts) plus retryClockSkewMs; one whose creation is unknown counts too.
    */
   async #createdBy(ids: string[], iat: number): Promise<string[]> {
     const out: string[] = [];
     for (const id of ids) {
       const created = (this.#followed.get(id) ?? (await this.#index.get?.(id)))?.createdAt;
-      if (!created || Math.floor(created.getTime() / 1000) <= iat) out.push(id);
+      // `iat` is whole seconds: a session from within that second counts as at it.
+      if (!created || Math.floor(created.getTime() / 1000) * 1000 <= iat * 1000 + this.#options.retryClockSkewMs) out.push(id);
     }
     return out;
   }
