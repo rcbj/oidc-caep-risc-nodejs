@@ -19,6 +19,7 @@ import {
   createCipheriv, createDecipheriv, createECDH, createHash, createHmac, createPrivateKey, createPublicKey,
   decapsulate, diffieHellman, randomBytes, timingSafeEqual, type KeyObject,
 } from 'node:crypto';
+import { kmac256 as nobleKmac256 } from '@noble/hashes/sha3-addons.js';
 import type { DecryptInput } from './provider.ts';
 
 export interface EncJwk {
@@ -370,11 +371,12 @@ export const ML_KEM_ALGS: Record<string, { type: string; ct: number; kw?: number
   'ML-KEM-1024+A256KW': { type: 'ml-kem-1024', ct: 1568, kw: 32 },
 };
 
-/** KMAC256(key, X, L octets, S = "") (NIST SP 800-185), with Node's Web Crypto KMAC256. */
-async function kmac256(key: Buffer, data: Buffer, length: number): Promise<Buffer> {
-  const subtle = globalThis.crypto.subtle;
-  const k = await subtle.importKey('raw-secret' as never, new Uint8Array(key), { name: 'KMAC256' } as never, false, ['sign']);
-  return Buffer.from(await subtle.sign({ name: 'KMAC256', outputLength: length * 8, customization: new Uint8Array(0) } as never, k, new Uint8Array(data)));
+/**
+ * KMAC256(key, X, L octets, S) (NIST SP 800-185), computed by @noble/hashes. Not Node's Web Crypto
+ * KMAC256, which Node still marks experimental: only stable runtime features.
+ */
+export function kmac256(key: Uint8Array, data: Uint8Array, length: number, customization: Uint8Array = new Uint8Array(0)): Buffer {
+  return Buffer.from(nobleKmac256(key, data, { dkLen: length, personalization: customization }));
 }
 
 /** K = KMAC256(SS, len32(AlgorithmID) || AlgorithmID || u32(L * 8)): PartyU/PartyV absent, S empty. */
