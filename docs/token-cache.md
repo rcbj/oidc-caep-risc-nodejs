@@ -13,7 +13,7 @@ All of these are options of `RelyingParty.create(config, options)` and `RelyingP
 | Option | Default | What it does |
 |---|---|---|
 | `tokenStore` | a `MemoryTokenStore` (this process's memory, at most 100 000 sessions, the oldest goes first) | Where entries are kept. |
-| `cacheKeyProvider` | for a `MemoryTokenStore`: a `RandomCacheKeyProvider` made for this relying party. For any other store: **none** (off) | Encrypts every entry and keys the slot HMAC. Opt in for a shared or persistent store. |
+| `cacheKeyProvider` | for a `MemoryTokenStore`: the store's own `RandomCacheKeyProvider`, made with the store and shared by every relying party over it. For any other store: **none** (off) | Encrypts every entry and keys the slot HMAC. Opt in for a shared or persistent store. |
 | `idleTimeout` | 24 hours (`DEFAULT_IDLE_TIMEOUT_MS`) | Milliseconds a session may go unused. `0` turns it off. |
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME_MS`) | Milliseconds after the sign-in a session lasts, however often it is refreshed. `0` turns it off. |
 | `cacheNamespace` | `oidc-caep-risc-nodejs/<client_id>` | Bound into every encrypted entry. Processes that share a store use the same one. |
@@ -29,12 +29,12 @@ What is always on, and needs nothing external: encryption of the library's memor
 Every entry a store holds is an envelope:
 
 ```json
-{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000001 }
+{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": "Q2Zx0vTnW1b3mVqA.3" }
 ```
 
-`ct` is AES-256-GCM (node:crypto) over the entry, with the 16-byte tag appended; `nonce` is 12 fresh random bytes for every write; both are base64url. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the namespace, the hashed slot and the `kid`, so an entry copied to another slot, another application's namespace or under another key id does not open. `version` is also sealed inside the ciphertext and must match.
+`ct` is AES-256-GCM (node:crypto) over the entry, with the 16-byte tag appended; `nonce` is 12 fresh random bytes for every write; both are base64url. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the namespace, the hashed slot and the `kid`, so an entry copied to another slot, another application's namespace or under another key id does not open. `version` is `<generation>.<n>`: a random 96-bit generation made when the session's entry is created, and the number of writes since. It is also sealed inside the ciphertext and must match. Because a new sign-in after a sign-out gets a new generation, a refresh that read the old entry can never compare-and-set over the new one.
 
-An entry that does not open — a changed byte, a retired key, another slot's entry, or a plain entry from before a key was configured — is no session: it is deleted, and `accessToken` answers as for a session that was never signed in (the person signs in again). It is never an error the application has to handle.
+An entry that fails authentication or is malformed — a changed byte, another slot's or namespace's entry, a plain entry from before a key was configured — is no session: it is deleted, and `accessToken` answers as for a session that was never signed in (the person signs in again). An entry under a key id this process's provider does not know is also no session here, but it is **kept**: during a rolling rotation another process may already have that key. A key provider that throws or rejects (a KMS outage) makes that one call fail with an `OidcError` (`config`) and the entry is kept; the next call, once the provider answers, finds it.
 
 ## Key providers
 
@@ -46,7 +46,7 @@ interface CacheKeyProvider {
 }
 ```
 
-- **`RandomCacheKeyProvider`** (the default for `MemoryTokenStore`): a random key and a random index key, made when the relying party is built and held only in memory, as node:crypto `KeyObject`s. They are never exported, logged or written down. Another process, or the same one after a restart, cannot read what it wrote — for a memory store, that is what you want.
+- **`RandomCacheKeyProvider`** (the default for `MemoryTokenStore`): a random key and a random index key, made with the store and held only in memory, as node:crypto `KeyObject`s. The key belongs to the store, so every relying party over one `MemoryTokenStore` reads the others' entries. They are never exported, logged or written down. Another process, or the same one after a restart, cannot read what it wrote — for a memory store, that is what you want.
 - **`StaticCacheKeyProvider(keys, currentKid, indexKey)`** for a shared or persistent store: `keys` maps key ids to 32 bytes from your configuration or secret store. Every process gets the same keys.
 - **A KMS**: implement the interface; each method may return a promise. No KMS SDK is a dependency of this library.
 
@@ -59,9 +59,13 @@ const cacheKeyProvider = new StaticCacheKeyProvider(
 const rp = await RelyingParty.fromFile('oidc.json', { tokenStore: myRedisStore, cacheKeyProvider });
 ```
 
-**Rotation:** add the new key, make it current, keep the old one until its entries have expired (at most `absoluteLifetime`), then drop it. Entries are written with `current()` and read by their own `kid`. The index key must not change: changing it orphans every entry, and everyone signs in once again.
+**Rotation:** give every process the new key first, then make it current, keep the old one until its entries have expired (at most `absoluteLifetime`), then drop it. Entries are written with `current()` and read by their own `kid`; a process that does not know a `kid` yet misses the entry and leaves it for the others. The index key must not change: changing it orphans every entry, and everyone signs in once again.
 
 **An application store with no provider** keeps working as before: its entries are written as plain JSON (the session's members plus `version`, `createdAt`, `lastUsedAt`), and the relying party logs one warning, when it is built, naming `cacheKeyProvider`.
+
+## The `TokenStore` interface
+
+Its signature has not changed: `TokenStore` is `TokenStore<CachedSession>`, `get`, `set` and `delete` take and return what they did, each may still return a promise, and `MemoryTokenStore`'s methods are still synchronous. A store written for an earlier release compiles and works unchanged, as long as it gives back what it was given. What it is given is new: the key is a hashed slot, and the value is a `CachedSession` with `version`, `createdAt` and `lastUsedAt` added — or, with a `cacheKeyProvider`, an envelope. `TokenStore<StoredSession>` is the same interface typed by that.
 
 ## Hashed slots
 
@@ -71,14 +75,14 @@ A store is never keyed by the application's session id. The slot is `base64url(H
 
 ## Lifetimes, checked at read
 
-Each entry carries `createdAt` (the sign-in; a refresh keeps it) and `lastUsedAt`. A read of an entry older than `absoluteLifetime`, or unused for `idleTimeout`, deletes it and answers no session. There is no timer: the check is at the read, and the store's own size bound stays at its insert. `lastUsedAt` is written back at most once a minute, by compare-and-set, so a read stays one store call.
+Each entry carries `createdAt` (the sign-in; a refresh keeps it) and `lastUsedAt`. A read of an entry older than `absoluteLifetime`, or unused for `idleTimeout`, deletes it and answers no session. There is no timer: the check is at the read, and the store's own size bound stays at its insert. The memory stores evict by insertion order, one step per eviction, from the hashed slot alone: nothing is decrypted or scanned to evict. `lastUsedAt` is written back at most once a minute, by compare-and-set, so a read stays one store call.
 
 ## Refresh
 
 - **One refresh per session at a time in a process**: concurrent `accessToken` calls wait for the one in flight.
-- **Written back by compare-and-set** against the version that was read. `TokenStore` has an optional `compareAndSet(slot, expectedVersion, next)` (`next` `null` deletes; `expectedVersion` `undefined` means "the slot is empty"); `MemoryTokenStore` implements it. **A store without it** gets read, compare, write — not atomic between processes; give a shared store `compareAndSet` (a Redis `WATCH`/Lua script, an SQL `UPDATE … WHERE version = ?`).
+- **Written back by compare-and-set** against the version that was read. `TokenStore` has an optional `compareAndSet(slot, expectedVersion, next)` (`expectedVersion` the string `version`, compared for equality; `next` `null` deletes; `expectedVersion` `undefined` means "the slot is empty"); `MemoryTokenStore` implements it. **A store without it** gets read, compare, write — not atomic between processes; give a shared store `compareAndSet` (a Redis `WATCH`/Lua script, an SQL `UPDATE … WHERE version = ?`).
 - **A refresh never brings back a deleted entry**: a sign-out, a revocation or a newer sign-in under the same id while the request was out wins.
-- **A refused refresh token** (`invalid_grant`) — what the loser of a race with another process sees when the provider rotates refresh tokens — makes the relying party wait 50 ms and read the store once more: if another process has rotated the tokens, its tokens are used; otherwise the entry is deleted and the person signs in again.
+- **A refused refresh token** (`invalid_grant`) — what the loser of a race with another process sees when the provider rotates refresh tokens — makes the relying party read the store at once and, if it finds no rotated entry, once more after 250 ms: if another process has rotated the tokens, its tokens are used; otherwise the entry is deleted and the person signs in again.
 
 ## Revocation on Shared Signals
 
@@ -94,7 +98,7 @@ With a `SignalsReceiver` given `relyingParty`, these events remove the matching 
 
 ## Redaction
 
-`util.inspect`, `JSON.stringify` and `String()` of an `OidcLogin`, an `AccessToken`, a `RelyingParty`, its `config`, a key provider, a `MemoryTokenStore` and a `MemorySessionIndex` show `[redacted]` (or nothing) in place of every token, client secret, private key and cache key. The members themselves are unchanged for the application to read. No log line or error message of the library carries a token.
+`util.inspect` and `String()` of an `OidcLogin` or an `AccessToken` show `[redacted]` in place of every token, so a log line or a debugger never prints one. `JSON.stringify` of them is unchanged and carries the tokens, because applications persist sign-in results with it; keep that output where you keep secrets. `util.inspect`, `JSON.stringify` and `String()` of a `RelyingParty`, its `config`, a key provider, a `MemoryTokenStore` and a `MemorySessionIndex` show `[redacted]` (or nothing) in place of every client secret, private key, cache key and entry. The members themselves are unchanged for the application to read. No log line or error message of the library carries a token.
 
 ## Wiping
 

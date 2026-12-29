@@ -5,14 +5,16 @@
 // lastUsedAt back at most once a minute, and does every conditional write by compare-and-set on the
 // entry's version, so a refresh or a touch never brings back an entry deleted meanwhile.
 
-import { hashedSlot, isSealed, open, seal, type CacheKeyProvider } from './cache-crypto.ts';
-import type { CachedSession, PlainStoredSession, StoredSession, TokenStore } from './token-store.ts';
+import { randomBytes } from 'node:crypto';
+import { hashedSlot, isSealed, open, seal, type CacheKeyMaterial, type CacheKeyProvider } from './cache-crypto.ts';
+import { OidcError } from './errors.ts';
+import { versionOf, type CachedSession, type PlainStoredSession, type StoredSession, type TokenStore } from './token-store.ts';
 
 /** lastUsedAt is written back at most this often. */
 const TOUCH_EVERY_MS = 60_000;
 
 export interface SessionCacheOptions {
-  store: TokenStore;
+  store: TokenStore<StoredSession>;
   /** Encrypts every entry and keys the slot HMAC. Absent: plain entries, SHA-256 slots. */
   keyProvider?: CacheKeyProvider | undefined;
   /** Bound into every entry's additional authenticated data. */
@@ -28,7 +30,7 @@ export interface SessionCacheOptions {
 /** One session as read: its tokens, and the version a conditional write must name. */
 export interface SessionRead {
   tokens: CachedSession;
-  version: number;
+  version: string;
   createdAt: number;
   lastUsedAt: number;
 }
@@ -39,19 +41,33 @@ interface Inner {
   lastUsedAt: number;
 }
 
-let counter = 0;
-
 /**
- * A version no earlier write to the slot had: one more than the last, and never less than the clock
- * in microseconds, so a slot deleted and written again does not repeat a version (no ABA).
+ * The version of a newly created entry: a random 96-bit generation and a count. A slot deleted and
+ * written again gets a new generation, so a refresh that read the old entry can never
+ * compare-and-set over the new one (no ABA), whatever the clocks of the processes say.
  */
-function nextVersion(previous?: number): number {
-  counter = (counter + 1) % 1000;
-  return Math.max((previous ?? 0) + 1, Date.now() * 1000 + counter);
+function newVersion(): string {
+  return `${randomBytes(12).toString('base64url')}.1`;
 }
 
-function versionOf(entry: StoredSession): number {
-  return typeof entry.version === 'number' ? entry.version : 0;
+/** The next version within the entry's generation; an entry with none (an older release's) starts one. */
+function nextVersion(previous: string): string {
+  const dot = previous.lastIndexOf('.');
+  const count = dot > 0 ? Number(previous.slice(dot + 1)) : Number.NaN;
+  if (!Number.isSafeInteger(count)) return newVersion();
+  return `${previous.slice(0, dot)}.${count + 1}`;
+}
+
+/** What decoding an entry found: the session, a bad entry (deleted), or a key this process lacks (kept). */
+type Decoded = { inner: Inner } | 'bad' | 'unknown-key';
+
+/** A key provider's failure (a KMS outage, say): reported, never a reason to delete the entry. */
+async function fromProvider<T>(what: string, call: () => T | Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    throw new OidcError('config', `the cache key provider failed (${what}); the session is kept`, { cause: err });
+  }
 }
 
 function plainTokens(entry: PlainStoredSession): CachedSession {
@@ -60,7 +76,7 @@ function plainTokens(entry: PlainStoredSession): CachedSession {
 }
 
 export class SessionCache {
-  readonly #store: TokenStore;
+  readonly #store: TokenStore<StoredSession>;
   readonly #keys: CacheKeyProvider | undefined;
   readonly #namespace: string;
   readonly #idle: number;
@@ -84,24 +100,29 @@ export class SessionCache {
 
   /** The slot a session's entry lives in. */
   async slot(session: string): Promise<string> {
-    return hashedSlot(session, this.#keys ? await this.#keys.indexKey() : undefined);
+    const keys = this.#keys;
+    return hashedSlot(session, keys ? await fromProvider('indexKey', () => keys.indexKey()) : undefined);
   }
 
   /**
-   * The session's entry, or `undefined` when there is none, it does not open (a wrong or retired key,
-   * a changed byte, a plain entry where a key is configured), or it has outlived its idle timeout or
-   * absolute lifetime. An entry that does not open or has expired is deleted.
+   * The session's entry, or `undefined` when there is none, it does not open, its key id is one this
+   * process does not know, or it has outlived its idle timeout or absolute lifetime. An entry that
+   * fails authentication, is malformed, is plain where a key is configured, or has expired is
+   * deleted. One under an unknown key id is KEPT: during a rolling rotation another process may
+   * already have the key. A key provider that throws makes the read throw, and the entry is kept.
    */
   async read(session: string, options: { touch?: boolean } = {}): Promise<SessionRead | undefined> {
     const slot = await this.slot(session);
     const raw = await this.#store.get(slot);
     if (!raw) return undefined;
     const version = versionOf(raw);
-    const inner = await this.#decode(slot, raw);
-    if (!inner) {
+    const decoded = await this.#decode(slot, raw);
+    if (decoded === 'unknown-key') return undefined;
+    if (decoded === 'bad') {
       await this.#cas(slot, version, null);
       return undefined;
     }
+    const inner = decoded.inner;
     const now = this.#now();
     if ((this.#absolute > 0 && now - inner.createdAt >= this.#absolute) || (this.#idle > 0 && now - inner.lastUsedAt >= this.#idle)) {
       await this.#cas(slot, version, null);
@@ -119,9 +140,9 @@ export class SessionCache {
   }
 
   /** Writes a new sign-in over whatever the slot held. Returns the version written. */
-  async write(session: string, tokens: CachedSession): Promise<number> {
+  async write(session: string, tokens: CachedSession): Promise<string> {
     const slot = await this.slot(session);
-    const version = nextVersion();
+    const version = newVersion();
     const now = this.#now();
     await this.#store.set(slot, await this.#encode(slot, tokens, version, now, now));
     return version;
@@ -143,30 +164,40 @@ export class SessionCache {
     await this.#store.delete(await this.slot(session));
   }
 
-  async #decode(slot: string, raw: StoredSession): Promise<Inner | undefined> {
-    if (this.#keys) {
+  async #decode(slot: string, raw: StoredSession): Promise<Decoded> {
+    const keys = this.#keys;
+    if (keys) {
       // With a key, only an envelope that opens is a session; a plain (legacy) entry is not.
-      if (!isSealed(raw)) return undefined;
-      const value = open(raw, await this.#keys.byId(raw.kid), this.#namespace, slot) as Partial<Inner> | undefined;
-      if (!value || !value.tokens || typeof value.createdAt !== 'number' || typeof value.lastUsedAt !== 'number') return undefined;
-      return value as Inner;
+      if (!isSealed(raw)) return 'bad';
+      const key: CacheKeyMaterial | undefined = await fromProvider('byId', () => keys.byId(raw.kid));
+      if (!key) return 'unknown-key';
+      let value: Partial<Inner> | undefined;
+      try {
+        value = open(raw, key, this.#namespace, slot) as Partial<Inner> | undefined;
+      } catch (err) {
+        throw new OidcError('config', 'the cache key provider returned a key that is not 32 bytes; the session is kept', { cause: err });
+      }
+      if (!value || !value.tokens || typeof value.createdAt !== 'number' || typeof value.lastUsedAt !== 'number') return 'bad';
+      return { inner: value as Inner };
     }
-    if (isSealed(raw)) return undefined;
+    // Without a key, an envelope cannot be read here, and may be another process's: keep it.
+    if (isSealed(raw)) return 'unknown-key';
     const now = this.#now();
-    return {
+    return { inner: {
       tokens: plainTokens(raw),
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : now,
       lastUsedAt: typeof raw.lastUsedAt === 'number' ? raw.lastUsedAt : now,
-    };
+    } };
   }
 
-  async #encode(slot: string, tokens: CachedSession, version: number, createdAt: number, lastUsedAt: number): Promise<StoredSession> {
-    if (this.#keys) return seal({ tokens, createdAt, lastUsedAt }, version, await this.#keys.current(), this.#namespace, slot);
+  async #encode(slot: string, tokens: CachedSession, version: string, createdAt: number, lastUsedAt: number): Promise<StoredSession> {
+    const keys = this.#keys;
+    if (keys) return seal({ tokens, createdAt, lastUsedAt }, version, await fromProvider('current', () => keys.current()), this.#namespace, slot);
     return { ...tokens, version, createdAt, lastUsedAt };
   }
 
   /** Compare-and-set through the store, or read-compare-write when the store has no compareAndSet. */
-  async #cas(slot: string, expected: number, next: StoredSession | null): Promise<boolean> {
+  async #cas(slot: string, expected: string, next: StoredSession | null): Promise<boolean> {
     if (typeof this.#store.compareAndSet === 'function') return !!(await this.#store.compareAndSet(slot, expected, next));
     const current = await this.#store.get(slot);
     if (!current || versionOf(current) !== expected) return false;

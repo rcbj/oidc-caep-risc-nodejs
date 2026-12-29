@@ -8,8 +8,9 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { inspect } from 'node:util';
 import {
   DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS, MemorySessionIndex, MemoryTokenStore, RandomCacheKeyProvider,
-  RelyingParty, StaticCacheKeyProvider, hashedSlot, type CachedSession, type OidcLogin, type StoredSession,
+  OidcError, RelyingParty, StaticCacheKeyProvider, hashedSlot, type CachedSession, type OidcLogin, type StoredSession,
 } from '../src/index.ts';
+import { SessionCache } from '../src/session-cache.ts';
 import { SECRET, config, signIn, startProvider, type Stub } from './stub-provider.ts';
 import { SharedMapStore, withoutCompareAndSet } from './shared-store.ts';
 
@@ -88,12 +89,39 @@ describe('the token cache', { concurrency: 1 }, () => {
       assert.equal(offered.usesDpop, true);
     });
 
-    it('a second relying party cannot read the first one\'s memory store (each has its own random key)', async () => {
+    it('two relying parties over one MemoryTokenStore read each other\'s entries: the key is the store\'s', async () => {
       const store = new MemoryTokenStore();
       const one = await RelyingParty.create(config(stub), { tokenStore: store });
       const two = await RelyingParty.create(config(stub), { tokenStore: store });
-      await signIn(one, {}, { session: 'own-key' });
-      assert.equal(await two.sessionTokens('own-key'), undefined);
+      const { login } = await signIn(one, {}, { session: 'shared-key' });
+      assert.equal((await two.sessionTokens('shared-key'))?.accessToken, login.accessToken);
+      await two.removeSession('shared-key');
+      assert.equal(await one.sessionTokens('shared-key'), undefined);
+      // Another store has another key.
+      const other = await RelyingParty.create(config(stub), { tokenStore: new MemoryTokenStore() });
+      await signIn(one, {}, { session: 'only-here' });
+      assert.equal(await other.sessionTokens('only-here'), undefined);
+    });
+
+    it('evicts by the size bound without decrypting anything', async () => {
+      const { provider } = keys('k1');
+      let opened = 0;
+      const counting = {
+        current: () => provider.current(),
+        byId: (kid: string) => { opened += 1; return provider.byId(kid); },
+        indexKey: () => provider.indexKey(),
+      };
+      const store = new MemoryTokenStore(3);
+      const rp = await RelyingParty.create(config(stub), { tokenStore: store, cacheKeyProvider: counting });
+      for (let i = 0; i < 8; i++) await signIn(rp, {}, { session: `bounded-${i}` });
+      assert.equal(store.size, 3);
+      assert.equal(opened, 0, 'no entry was decrypted to evict one');
+      assert.equal(await rp.sessionTokens('bounded-0'), undefined, 'the oldest went first');
+      assert.ok(await rp.sessionTokens('bounded-7'));
+      const index = new MemorySessionIndex(2);
+      for (let i = 0; i < 5; i++) index.add({ localId: `i-${i}`, person: 'p' });
+      assert.equal(index.size, 2);
+      assert.deepEqual(index.byPerson('p').sort(), ['i-3', 'i-4']);
     });
   });
 
@@ -108,7 +136,7 @@ describe('the token cache', { concurrency: 1 }, () => {
       assert.match(warnings[0]!, /cacheKeyProvider/);
       const row = JSON.parse(rows.get(hashedSlot('plain-1'))!) as Record<string, unknown>;
       assert.equal(row.accessToken, login.accessToken, 'stored as before');
-      assert.equal(typeof row.version, 'number');
+      assert.match(String(row.version), /^[A-Za-z0-9_-]{16}\.1$/);
       assert.equal(typeof row.createdAt, 'number');
       assert.ok(!rows.has('plain-1'));
     });
@@ -143,9 +171,16 @@ describe('the token cache', { concurrency: 1 }, () => {
       assert.equal(kidOf('new'), 'k2');
       assert.equal((await both.sessionTokens('old'))?.accessToken, old.accessToken);
       assert.equal((await after.sessionTokens('new'))?.accessToken, young.accessToken);
-      // Once k1 is gone, its entries are no session, and are deleted.
+      // A process that does not know k1 misses the entry, and KEEPS it: during a rolling rotation
+      // another process may still have the key.
       assert.equal(await after.sessionTokens('old'), undefined);
-      assert.ok(!rows.has(hashedSlot('old', index)));
+      assert.ok(rows.has(hashedSlot('old', index)));
+      assert.equal((await both.sessionTokens('old'))?.accessToken, old.accessToken);
+      // The other way round: an entry under a kid a lagging process has not been given yet.
+      const lagging = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', index) });
+      assert.equal(await lagging.sessionTokens('new'), undefined);
+      assert.ok(rows.has(hashedSlot('new', index)));
+      assert.equal((await both.sessionTokens('new'))?.accessToken, young.accessToken);
     });
 
     it('treats a changed, moved, foreign or plaintext entry as no session, and deletes it', async () => {
@@ -176,8 +211,8 @@ describe('the token cache', { concurrency: 1 }, () => {
 
       // A changed outer version.
       await signIn(rp, {}, { session: 'versioned' });
-      const v = JSON.parse(rows.get(slot('versioned'))!) as { version: number };
-      rows.set(slot('versioned'), JSON.stringify({ ...v, version: v.version + 1 }));
+      const v = JSON.parse(rows.get(slot('versioned'))!) as { version: string };
+      rows.set(slot('versioned'), JSON.stringify({ ...v, version: v.version.replace(/\.1$/, '.2') }));
       assert.equal(await rp.sessionTokens('versioned'), undefined);
 
       // A plaintext entry where a key is configured (an entry from before the key was set).
@@ -185,6 +220,47 @@ describe('the token cache', { concurrency: 1 }, () => {
       assert.equal(await rp.sessionTokens('legacy'), undefined);
       assert.ok(!rows.has(slot('legacy')));
       await assert.rejects(rp.accessToken('legacy'), /sign in again/);
+    });
+
+    it('a key provider that fails reports the failure and keeps the entry', async () => {
+      const rows = new Map<string, string>();
+      const { provider, index } = keys('k1');
+      let failures = 1;
+      const flaky = {
+        current: () => provider.current(),
+        byId: async (kid: string) => {
+          if (failures-- > 0) throw new Error('KMS unavailable: secret-detail-123');
+          return provider.byId(kid);
+        },
+        indexKey: () => provider.indexKey(),
+      };
+      const rp = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: flaky });
+      const { login } = await signIn(rp, {}, { session: 'kms-outage' });
+      const err = await rp.accessToken('kms-outage').then(() => undefined, (e: Error) => e);
+      assert.ok(err instanceof OidcError && /cache key provider failed/.test(err.message), String(err));
+      assert.ok(!err.message.includes('secret-detail-123'));
+      assert.ok(rows.has(hashedSlot('kms-outage', index)), 'the entry survived the outage');
+      assert.equal((await rp.accessToken('kms-outage')).accessToken, login.accessToken);
+      // A rejecting indexKey and a key of the wrong size are reported the same way.
+      const noIndex = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: { ...flaky, indexKey: async () => { throw new Error('down'); } } });
+      await assert.rejects(noIndex.sessionTokens('kms-outage'), /cache key provider failed/);
+      const short = await RelyingParty.create(config(stub), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: { ...flaky, byId: () => randomBytes(16) } });
+      await assert.rejects(short.sessionTokens('kms-outage'), /not 32 bytes/);
+      assert.ok(rows.has(hashedSlot('kms-outage', index)));
+    });
+
+    it('a version never repeats after a delete: a stale compare-and-set cannot land on a new sign-in', async () => {
+      const store = new MemoryTokenStore<StoredSession>();
+      const cache = new SessionCache({ store, keyProvider: new RandomCacheKeyProvider(), namespace: 'ns', idleTimeout: 0, absoluteLifetime: 0 });
+      const tokens = (access: string): CachedSession => ({ subject: 's', issuer: 'i', idToken: 'x', claims: {}, accessToken: access, tokenType: 'Bearer' });
+      for (let round = 0; round < 50; round++) {
+        await cache.write('aba', tokens('first'));
+        const stale = (await cache.read('aba'))!;
+        await cache.remove('aba');
+        await cache.write('aba', tokens('second'));
+        assert.equal(await cache.replace('aba', stale, tokens('revoked-comes-back')), false, `round ${round}`);
+        assert.equal((await cache.read('aba'))?.tokens.accessToken, 'second');
+      }
     });
 
     it('refuses a key that is not 32 bytes', () => {
@@ -319,9 +395,13 @@ describe('the token cache', { concurrency: 1 }, () => {
       const store = new MemoryTokenStore();
       const indexStore = new MemorySessionIndex();
       indexStore.add({ localId: 'redact-me', person: login.subject, idpSession: 'sid-x' });
-      const shown = [login, token, tokens, random, provider, store, indexStore, rp, rp.config].flatMap((value) => [
-        inspect(value, { depth: 10, showHidden: false }), JSON.stringify(value) ?? '', String(value),
-      ]);
+      // Token objects: printed redacted. Configuration and key objects: serialised redacted as well.
+      const shown = [
+        ...[login, token, tokens].flatMap((value) => [inspect(value, { depth: 10, showHidden: false }), String(value)]),
+        ...[random, provider, store, indexStore, rp, rp.config].flatMap((value) => [
+          inspect(value, { depth: 10, showHidden: false }), JSON.stringify(value) ?? '', String(value),
+        ]),
+      ];
       const secrets = [
         ...secretsOf(login), SECRET, bytes.k1!.toString('base64'), bytes.k1!.toString('hex'), index.toString('hex'),
         bytes.k1!.toString('base64url'),
@@ -332,6 +412,14 @@ describe('the token cache', { concurrency: 1 }, () => {
       // The members are all still there for the application.
       assert.equal(typeof login.accessToken, 'string');
       assert.deepEqual(Object.keys({ ...login }).includes('accessToken'), true);
+      // JSON.stringify of a sign-in result is what it was: applications persist it, tokens and all.
+      const persisted = JSON.parse(JSON.stringify(login)) as Record<string, unknown>;
+      assert.equal(persisted.accessToken, login.accessToken);
+      assert.equal(persisted.idToken, login.idToken);
+      assert.equal(persisted.refreshToken, login.refreshToken);
+      assert.equal(persisted.session, 'redact-me');
+      assert.equal((JSON.parse(JSON.stringify(token)) as { accessToken: string }).accessToken, token.accessToken);
+      assert.equal(JSON.stringify(tokens), JSON.stringify({ ...tokens }));
       // An error about a missing session names no session id or token.
       const err = await rp.accessToken('no-such-session-id-9f2').catch((e: Error) => e);
       assert.ok(!String((err as Error).message).includes('no-such-session-id-9f2'));

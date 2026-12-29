@@ -43,7 +43,7 @@ export interface CacheKeyProvider {
   indexKey(): CacheKeyMaterial | Promise<CacheKeyMaterial>;
 }
 
-/** The serialised form of one encrypted entry. Every member is a string except `v` and `version`. */
+/** The serialised form of one encrypted entry. Every member is a string except `v`. */
 export interface SealedEntry {
   v: 1;
   kid: string;
@@ -51,8 +51,11 @@ export interface SealedEntry {
   nonce: string;
   /** base64url of the ciphertext with the 16-byte GCM tag appended. */
   ct: string;
-  /** The entry's version, also inside the ciphertext, where it is authenticated. */
-  version: number;
+  /**
+   * The entry's version, also inside the ciphertext, where it is authenticated: `<generation>.<n>`,
+   * a random generation made when the session's entry is created and a count of writes since.
+   */
+  version: string;
 }
 
 function secret(material: CacheKeyMaterial, what: string): KeyObject {
@@ -187,7 +190,7 @@ export function isSealed(value: unknown): value is SealedEntry {
 }
 
 /** Encrypts a JSON value under `key`. The plaintext Buffer is zero-filled before this returns. */
-export function seal(value: unknown, version: number, key: CacheKey, namespace: string, slot: string): SealedEntry {
+export function seal(value: unknown, version: string, key: CacheKey, namespace: string, slot: string): SealedEntry {
   const nonce = randomBytes(NONCE_BYTES);
   const cipher = createCipheriv('aes-256-gcm', secret(key.key, 'the cache key'), nonce, { authTagLength: TAG_BYTES });
   cipher.setAAD(entryAad(namespace, slot, key.kid));
@@ -201,18 +204,20 @@ export function seal(value: unknown, version: number, key: CacheKey, namespace: 
 }
 
 /**
- * Opens an entry, or returns `undefined` when it does not decrypt, does not authenticate, was written
- * for another slot or namespace, names a key the provider no longer has, or its outer version is not
- * the one sealed inside. The caller treats all of those as no session.
+ * Opens an entry with `key` (the key its `kid` names). Returns the value, or `undefined` when the
+ * entry itself is bad: it does not authenticate (a changed byte, another slot's or namespace's
+ * entry, another key under the same id), it is malformed, or its outer version is not the one sealed
+ * inside. Those are the only answers on which the caller deletes the entry. A key that is not 32
+ * bytes is the provider's fault, not the entry's, and throws.
  */
-export function open(entry: SealedEntry, key: CacheKeyMaterial | undefined, namespace: string, slot: string): unknown {
-  if (!key) return undefined;
+export function open(entry: SealedEntry, key: CacheKeyMaterial, namespace: string, slot: string): unknown {
+  const material = secret(key, 'the cache key');
   let plain: Buffer | undefined;
   try {
     const nonce = Buffer.from(entry.nonce, 'base64url');
     const sealed = Buffer.from(entry.ct, 'base64url');
     if (nonce.length !== NONCE_BYTES || sealed.length < TAG_BYTES) return undefined;
-    const decipher = createDecipheriv('aes-256-gcm', secret(key, 'the cache key'), nonce, { authTagLength: TAG_BYTES });
+    const decipher = createDecipheriv('aes-256-gcm', material, nonce, { authTagLength: TAG_BYTES });
     decipher.setAAD(entryAad(namespace, slot, entry.kid));
     decipher.setAuthTag(sealed.subarray(sealed.length - TAG_BYTES));
     plain = Buffer.concat([decipher.update(sealed.subarray(0, sealed.length - TAG_BYTES)), decipher.final()]);
@@ -220,7 +225,7 @@ export function open(entry: SealedEntry, key: CacheKeyMaterial | undefined, name
     if (inner.version !== entry.version) return undefined;
     return inner.value;
   } catch {
-    // A wrong key, a changed byte, a truncated entry: all of them are "no entry", never an error.
+    // The tag does not verify, or what it protects is not JSON: the entry is bad, never an error.
     return undefined;
   } finally {
     plain?.fill(0);
@@ -230,7 +235,7 @@ export function open(entry: SealedEntry, key: CacheKeyMaterial | undefined, name
 const TOKEN_MEMBERS = new Set(['accessToken', 'refreshToken', 'idToken', 'access_token', 'refresh_token', 'id_token']);
 const SECRET_MEMBERS = new Set(['clientSecret', 'privateKeyPem', 'dpopKeyPem', 'encryptionKeys']);
 
-function redact<T extends object>(target: T, name: string, members: Set<string>): T {
+function redact<T extends object>(target: T, name: string, members: Set<string>, json: boolean): T {
   const shown = () => {
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(target)) out[key] = members.has(key) && value !== undefined ? '[redacted]' : value;
@@ -238,21 +243,26 @@ function redact<T extends object>(target: T, name: string, members: Set<string>)
   };
   Object.defineProperties(target, {
     toString: { value: () => `${name} ${JSON.stringify(shown())}`, enumerable: false, configurable: true },
-    toJSON: { value: shown, enumerable: false, configurable: true },
     [INSPECT]: { value: () => `${name} ${JSON.stringify(shown())}`, enumerable: false, configurable: true },
+    ...(json ? { toJSON: { value: shown, enumerable: false, configurable: true } } : {}),
   });
   return target;
 }
 
 /**
- * Gives an object holding tokens a `toString`, `toJSON` and `util.inspect` that show `[redacted]` in
- * place of each token. Non-enumerable, so a spread or `Object.keys` sees the same members as before.
+ * Gives an object holding tokens a `toString` and a `util.inspect` that show `[redacted]` in place of
+ * each token, so a log line or a debugger never prints one. Non-enumerable, so a spread or
+ * `Object.keys` sees the same members as before. `JSON.stringify` is left alone on purpose: an
+ * application persists a sign-in result (in its own session store, say) with it, and needs the tokens.
  */
 export function redactTokens<T extends object>(target: T, name: string): T {
-  return redact(target, name, TOKEN_MEMBERS);
+  return redact(target, name, TOKEN_MEMBERS, false);
 }
 
-/** The same for a configuration: the client secret and every private key show as `[redacted]`. */
+/**
+ * The same for a configuration, `toJSON` included: the client secret and every private key show as
+ * `[redacted]` however it is printed or serialised.
+ */
 export function redactSecrets<T extends object>(target: T, name: string): T {
-  return redact(target, name, SECRET_MEMBERS);
+  return redact(target, name, SECRET_MEMBERS, true);
 }

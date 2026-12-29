@@ -6,7 +6,7 @@ import type { StoredSession, TokenStore } from '../src/index.ts';
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-export class SharedMapStore implements TokenStore {
+export class SharedMapStore implements TokenStore<StoredSession> {
   readonly rows: Map<string, string>;
 
   constructor(rows: Map<string, string>) {
@@ -29,11 +29,11 @@ export class SharedMapStore implements TokenStore {
     this.rows.delete(slot);
   }
 
-  async compareAndSet(slot: string, expectedVersion: number | undefined, next: StoredSession | null): Promise<boolean> {
+  async compareAndSet(slot: string, expectedVersion: string | undefined, next: StoredSession | null): Promise<boolean> {
     await tick();
     const row = this.rows.get(slot);
     const current = row ? JSON.parse(row) as StoredSession : undefined;
-    if (expectedVersion === undefined ? current !== undefined : !current || (current.version ?? 0) !== expectedVersion) return false;
+    if (expectedVersion === undefined ? current !== undefined : !current || (typeof current.version === 'string' ? current.version : '') !== expectedVersion) return false;
     if (next === null) this.rows.delete(slot);
     else this.rows.set(slot, JSON.stringify(next));
     return true;
@@ -41,7 +41,7 @@ export class SharedMapStore implements TokenStore {
 }
 
 /** The same store with no compareAndSet: the relying party falls back to read, compare, write. */
-export function withoutCompareAndSet(store: SharedMapStore): TokenStore {
+export function withoutCompareAndSet(store: SharedMapStore): TokenStore<StoredSession> {
   return {
     get: (slot) => store.get(slot),
     set: (slot, entry) => store.set(slot, entry),

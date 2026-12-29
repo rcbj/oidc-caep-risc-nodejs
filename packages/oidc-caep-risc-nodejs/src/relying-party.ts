@@ -14,16 +14,19 @@ import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
 import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
-import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
-import { RandomCacheKeyProvider, redactSecrets, redactTokens, type CacheKeyProvider } from './cache-crypto.ts';
+import { MemoryTokenStore, memoryStoreKeyProvider, type CachedSession, type StoredSession, type TokenStore } from './token-store.ts';
+import { redactSecrets, redactTokens, type CacheKeyProvider } from './cache-crypto.ts';
 import { SessionCache, type SessionRead } from './session-cache.ts';
 import type { Jwk } from './ssf/jws.ts';
 
 /** An access token is renewed when it has this little time left. */
 const RENEW_BEFORE_MS = 30_000;
 
-/** How long a refresh refused with invalid_grant waits for another process's write-back before reading the store. */
-const REFRESH_RACE_SETTLE_MS = 50;
+/**
+ * A refresh refused with invalid_grant reads the store at once and, finding no rotated entry, once
+ * more after this long, for another process's write-back still on its way. As the sibling libraries.
+ */
+const REFRESH_RACE_SETTLE_MS = 250;
 
 /** The default idle timeout of a cached session: 24 hours. */
 export const DEFAULT_IDLE_TIMEOUT_MS = 24 * 60 * 60_000;
@@ -92,11 +95,11 @@ export interface CompleteOptions {
 /** Options that are objects rather than configuration. */
 export interface RelyingPartyOptions {
   /** Where sign-in tokens are cached. Default: this process's memory ({@link MemoryTokenStore}). */
-  tokenStore?: TokenStore;
+  tokenStore?: TokenStore | TokenStore<StoredSession>;
   /**
    * The keys that encrypt every cache entry and key the slot HMAC. Default: for the library's own
-   * {@link MemoryTokenStore} (the default store, or one passed in), a {@link RandomCacheKeyProvider}
-   * made for this relying party; for any other store, none — its entries are written as before, in
+   * {@link MemoryTokenStore} (the default store, or one passed in), the store's own random key (a
+   * {@link RandomCacheKeyProvider} made with the store, shared by every relying party over it); for any other store, none — its entries are written as before, in
    * plain JSON, and one warning names this option. Give a shared or persistent store a
    * {@link StaticCacheKeyProvider}, or a provider over a KMS, so that every process reads the others'.
    */
@@ -532,11 +535,15 @@ export class RelyingParty {
         // session is over, and its entry goes — but only the entry this refresh started from.
         // A refused refresh token (invalid_grant) is what the loser of a race with another process
         // sees when the provider rotates them; the winner's write-back may still be on its way, so
-        // that one case waits a moment before it reads.
-        if (err instanceof OidcError && err.oauthError === 'invalid_grant') await new Promise((resolve) => setTimeout(resolve, REFRESH_RACE_SETTLE_MS));
-        const now = await this.#cache.read(session, { touch: false });
-        if (now && now.tokens.refreshToken !== cached.refreshToken && now.tokens.subject === cached.subject && !flight.cancelled) {
-          return accessTokenOf(now.tokens);
+        // that one case reads at once and, finding nothing newer, once more after a moment.
+        const rotated = (now: SessionRead | undefined) =>
+          !!now && now.tokens.refreshToken !== cached.refreshToken && now.tokens.subject === cached.subject && !flight.cancelled;
+        let now = await this.#cache.read(session, { touch: false });
+        if (rotated(now)) return accessTokenOf(now!.tokens);
+        if (err instanceof OidcError && err.oauthError === 'invalid_grant' && now && !flight.cancelled) {
+          await new Promise((resolve) => setTimeout(resolve, REFRESH_RACE_SETTLE_MS));
+          now = await this.#cache.read(session, { touch: false });
+          if (rotated(now)) return accessTokenOf(now!.tokens);
         }
         if (now && !flight.cancelled && sameEntry(now.tokens, cached)) await this.#cache.replace(session, now, null);
       }
@@ -872,9 +879,11 @@ function expiring(cached: CachedSession): boolean {
 
 /** The session cache a relying party is built with: the store, its keys, its lifetimes. */
 function sessionCacheFor(config: ResolvedConfig, options: RelyingPartyOptions): SessionCache {
-  const store = options.tokenStore ?? new MemoryTokenStore();
+  // Every store is a JSON key-value store to the cache; the type parameter only documents what it holds.
+  const store = (options.tokenStore ?? new MemoryTokenStore<StoredSession>()) as TokenStore<StoredSession>;
   let keyProvider = options.cacheKeyProvider;
-  if (!keyProvider && store instanceof MemoryTokenStore) keyProvider = new RandomCacheKeyProvider();
+  // The memory store's random key is the store's: every relying party over one store shares it.
+  if (!keyProvider && store instanceof MemoryTokenStore) keyProvider = memoryStoreKeyProvider(store);
   if (!keyProvider) {
     // One warning when the relying party is built, never per sign-in.
     (options.log ?? console).warn('oidc-caep-risc-nodejs: the tokenStore given is not a MemoryTokenStore and no cacheKeyProvider is set, '

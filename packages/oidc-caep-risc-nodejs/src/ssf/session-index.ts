@@ -49,7 +49,7 @@ interface IndexRow {
 const INDEX_NAMESPACE = 'oidc-caep-risc-nodejs/session-index';
 
 /**
- * One process's memory, bounded: expired sessions go first, then the oldest. Nothing it holds is in
+ * One process's memory, bounded: the oldest session goes first. Nothing it holds is in
  * the clear: each session sits in a slot keyed by an HMAC of its local id, is looked up by HMACs of
  * the person, the email and the provider session, and is itself encrypted (AES-256-GCM) under a
  * random key made when the index is built and held only in this process's memory.
@@ -72,7 +72,9 @@ export class MemorySessionIndex implements SessionIndex {
   }
 
   #open(slot: string, row: IndexRow): TrackedSession | undefined {
-    const value = open(row.sealed, this.#keys.byId(row.sealed.kid), INDEX_NAMESPACE, slot) as
+    const key = this.#keys.byId(row.sealed.kid);
+    if (!key) return undefined;
+    const value = open(row.sealed, key, INDEX_NAMESPACE, slot) as
       (Omit<TrackedSession, 'expiresAt'> & { expiresAt?: number }) | undefined;
     if (!value) return undefined;
     const { expiresAt, ...rest } = value;
@@ -82,8 +84,8 @@ export class MemorySessionIndex implements SessionIndex {
   add(session: TrackedSession): void {
     const slot = this.#hash('local', session.localId);
     if (this.#rows.size >= this.#max && !this.#rows.has(slot)) {
-      const now = Date.now();
-      for (const [key, value] of this.#rows) if (value.expiresAt !== undefined && value.expiresAt <= now) this.#rows.delete(key);
+      // The size bound evicts the oldest row by insertion order (the Map's own), O(1) each, from the
+      // hashed slot alone: nothing is decrypted and nothing is scanned. Expired rows go at their read.
       while (this.#rows.size >= this.#max) {
         const oldest = this.#rows.keys().next().value;
         if (oldest === undefined) break;
@@ -105,7 +107,7 @@ export class MemorySessionIndex implements SessionIndex {
       email: email !== undefined ? this.#hash('email', email) : undefined,
       idpSession: session.idpSession !== undefined ? this.#hash('idp', session.idpSession) : undefined,
       expiresAt,
-      sealed: seal(stored, 1, this.#keys.current(), INDEX_NAMESPACE, slot),
+      sealed: seal(stored, '1', this.#keys.current(), INDEX_NAMESPACE, slot),
     });
   }
 
