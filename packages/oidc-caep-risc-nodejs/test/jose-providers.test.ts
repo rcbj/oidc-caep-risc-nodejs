@@ -246,7 +246,10 @@ describe('base64url segments are decoded strictly', () => {
         if (!parts[i]) continue;
         const bent = [...parts];
         bent[i] = twist(bent[i]!);
-        await assert.rejects(() => decryptCompactJwe(bent.join('.'), [v.recipient_private_jwk]), refusedJwe, `${file} segment ${i}`);
+        // The protected header is refused before any key is tried (its own message); every other
+        // segment with the uniform error.
+        await assert.rejects(() => decryptCompactJwe(bent.join('.'), [v.recipient_private_jwk]),
+          i === 0 ? (err: unknown) => err instanceof OidcError && err.code === 'decryption' : refusedJwe, `${file} segment ${i}`);
       }
       const k = v.recipient_private_jwk;
       for (const m of ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi', 'x', 'y', 'pub', 'priv'].filter((m) => typeof k[m] === 'string')) {
