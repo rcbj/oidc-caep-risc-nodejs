@@ -6,8 +6,8 @@
 // AKP key bound to another algorithm is not a candidate); an RSA key is at least 2048 bits; an HMAC
 // secret is at least the hash's size; `none` is never verified, and HMAC never for a SET.
 //
-// The cryptography is `jose`'s (jose/standard.ts) for RSA, ECDSA on the P curves, EdDSA on Ed25519,
-// ML-DSA and HMAC, and this library's own (jose/iya-jws.ts) for ES256K, Ed448, SLH-DSA and the
+// The cryptography is `jose`'s (jose/standard.ts) for RSA, ECDSA on the P curves, EdDSA on Ed25519
+// and HMAC, and this library's own (jose/iya-jws.ts) for ES256K, Ed448, ML-DSA, SLH-DSA and the
 // composite ML-DSA algorithms. jose/algorithms.ts is the one table that chooses.
 
 import { createPublicKey } from 'node:crypto';

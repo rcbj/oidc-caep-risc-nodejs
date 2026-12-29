@@ -1,7 +1,8 @@
 // The `iya` JWS verifier: this library's own node:crypto code (OpenSSL 3.5, Node.js 24.8 and later),
 // moved here unchanged from ssf/jws.ts and kept only for the algorithms algorithms.ts routes to it,
-// which `jose` does not implement: ECDSA on secp256k1 (RFC 8812), EdDSA on Ed448 (RFC 8037),
-// SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, RFC 9964 AKP keys), and the composite ML-DSA
+// which `jose` does not implement (or implements only on Node's experimental Web Crypto ML-DSA):
+// ECDSA on secp256k1 (RFC 8812), EdDSA on Ed448 (RFC 8037), ML-DSA-44/65/87 (FIPS 204, RFC 9964 AKP
+// keys, through node:crypto's KeyObject API), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, RFC 9964 AKP keys), and the composite ML-DSA
 // algorithms of draft-ietf-jose-pq-composite-sigs (-07, and the two -03 kept: ML-DSA-65-Ed25519 and
 // ML-DSA-87-Ed448), in both the -07 (0x04 point, DER signature) and -03 (x || y, r || s) ECDSA forms.
 //
@@ -39,6 +40,9 @@ const composite = (ml: Pq, trad: Trad, label: string, prehash: (m: Buffer) => Bu
 const ALGS: Record<string, Spec> = {
   ES256K: { family: 'ec', hash: 'sha256', crv: 'secp256k1', size: 32 },
   EdDSA: { family: 'eddsa' },
+  'ML-DSA-44': { family: 'pq', ...ML_DSA_44 },
+  'ML-DSA-65': { family: 'pq', ...ML_DSA_65 },
+  'ML-DSA-87': { family: 'pq', ...ML_DSA_87 },
   'SLH-DSA-SHA2-128s': { family: 'pq', ...SLH_SHA2 },
   'SLH-DSA-SHAKE-128s': { family: 'pq', ...SLH_SHAKE },
   'ML-DSA-44-ES256': composite(ML_DSA_44, P256, 'COMPSIG-MLDSA44-ECDSA-P256-SHA256', sha256),
@@ -125,7 +129,7 @@ export function verifyIya(alg: string, jwk: Record<string, unknown>, data: Buffe
       const pub = b64url(String(jwk.pub), 'key');
       if (pub.length !== spec.pub) throw new Error(`the public key is ${pub.length} octets, not ${spec.pub}`);
       if (sig.length !== spec.sig) return false;
-      // Pure SLH-DSA with an empty context.
+      // Pure ML-DSA / SLH-DSA with an empty context.
       return verify(null, data, pqKey(spec, pub), sig);
     }
     case 'composite': return verifyComposite(spec, jwk, data, sig);

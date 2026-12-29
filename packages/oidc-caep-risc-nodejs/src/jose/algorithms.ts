@@ -20,7 +20,7 @@ export type Provider = 'standard' | 'iya';
 /** A row: the provider, and for an `iya` row why and which `jose` release is expected to add it. */
 export interface AlgorithmRow {
   provider: Provider;
-  /** For `iya` rows: the `jose` release expected to implement it ("none announced" until one is). */
+  /** For `iya` rows: the `jose` (or Node) release expected to make it standard ("none announced" until one is). */
   expected?: string;
   /** For `iya` rows: why `jose` does not do it today. */
   reason?: string;
@@ -38,6 +38,13 @@ const ED448 = 'jose 6 implements EdDSA on Ed25519 only';
 const X448 = 'jose 6 implements ECDH-ES on the P curves and X25519 only';
 const MLKEM = 'draft-ietf-jose-pqc-kem (iya-sts\'s reading: header ek, KMAC256); jose implements no KEM JWE';
 const HPKE_DRAFT = 'draft-ietf-jose-hpke-encrypt; jose implements no HPKE';
+/**
+ * jose implements ML-DSA on Web Crypto, and Node's Web Crypto ML-DSA is still experimental (it emits
+ * an ExperimentalWarning). Only a stable runtime feature counts, so ML-DSA stays on node:crypto's
+ * KeyObject API, which is not, until Node marks it stable.
+ */
+export const NODE_WEBCRYPTO_ML_DSA = 'the Node release that marks WebCrypto ML-DSA stable (none announced as of 2026-12-29)';
+const ML_DSA_WEBCRYPTO = 'jose implements ML-DSA on Node\'s Web Crypto, which Node still marks experimental';
 
 /**
  * JWS algorithms, keyed by `alg`, or `alg/crv` where the key's curve decides (EdDSA, RFC 8037).
@@ -51,7 +58,9 @@ export const JWS_ALGORITHMS: Readonly<Record<string, AlgorithmRow>> = Object.fre
   EdDSA: standard,
   'EdDSA/Ed448': iya(ED448),
   Ed25519: standard,
-  'ML-DSA-44': standard, 'ML-DSA-65': standard, 'ML-DSA-87': standard,
+  'ML-DSA-44': iya(ML_DSA_WEBCRYPTO, NODE_WEBCRYPTO_ML_DSA),
+  'ML-DSA-65': iya(ML_DSA_WEBCRYPTO, NODE_WEBCRYPTO_ML_DSA),
+  'ML-DSA-87': iya(ML_DSA_WEBCRYPTO, NODE_WEBCRYPTO_ML_DSA),
   'SLH-DSA-SHA2-128s': iya(SLH),
   'SLH-DSA-SHAKE-128s': iya(SLH),
   'ML-DSA-44-ES256': iya(COMPOSITE),
