@@ -14,6 +14,7 @@ import {
 } from '../src/index.ts';
 import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
 import { SharedMapStore } from './shared-store.ts';
+import type { StoredSession } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -494,6 +495,197 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       subject: 's', issuer: provider.url, idToken: 'i', claims: { sub: 's' }, accessToken: 'a', tokenType: 'Bearer', expiresAt: Date.now() + 3_600_000,
     });
     assert.equal((await rp.accessToken('kept')).accessToken, 'a');
+  });
+
+  /** A receiver over the stub transmitter for these tests. */
+  const receiverFor = (rp: RelyingParty | undefined, onEndSessions: (ids: string[]) => void = () => {}) => new SignalsReceiver({
+    transmitter: stub.url,
+    headers: () => ({ authorization: 'Bearer app-token' }),
+    ...(rp ? { relyingParty: rp } : {}),
+    addSubjects: false,
+    onEndSessions,
+    pollIntervalMs: 60_000,
+    log: { info() {}, warn() {}, error() {} },
+  });
+  const cachedFor = (person: { person: string; idpSession: string }, tag: string) => ({
+    subject: person.person, issuer: provider.url, idToken: `id-${tag}`, claims: { sub: person.person, sid: person.idpSession },
+    accessToken: `at-${tag}`, tokenType: 'Bearer', expiresAt: Date.now() + 3_600_000,
+  });
+
+  it('an account event with a complex subject ends every session of the user, not only the named one', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push(ids); });
+    await receiver.start();
+    receiver.stop();
+    const one = session('L-d1', 'dora', 'IDP-D1');
+    const two = session('L-d2', 'dora', 'IDP-D2');
+    for (const s of [one, two]) {
+      await rp.storeSession(s.localId, cachedFor(s, s.localId));
+      await receiver.track(s);
+    }
+    deliver(stub, EVENT.accountDisabled, { format: 'complex', user: userOf('dora'), session: { format: 'opaque', id: 'IDP-D1' } });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-d1', 'L-d2']]);
+    assert.equal(await rp.sessionTokens('L-d1'), undefined);
+    assert.equal(await rp.sessionTokens('L-d2'), undefined);
+  });
+
+  it('a removal that cannot be done now (key unknown here) is not acknowledged, and the process that can do it acks', async () => {
+    const rows = new Map<string, string>();
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const index = randomBytes(32);
+    const a = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', index) });
+    const b = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', index) });
+    const person = session('L-e1', 'erin', 'IDP-E1');
+    await a.storeSession(person.localId, cachedFor(person, 'e1')); // under k2
+    const receiverA = receiverFor(a);
+    const receiverB = receiverFor(b);
+    for (const r of [receiverA, receiverB]) {
+      await r.start();
+      r.stop();
+      await r.track(person);
+    }
+    const jti = deliver(stub, EVENT.accountDisabled, userOf('erin'));
+    await receiverB.pollOnce();
+    await receiverB.pollOnce();
+    assert.ok(!stub.acked.includes(jti), 'B could not remove the tokens and did not acknowledge');
+    assert.ok(!(jti in stub.errs), 'nor refused the SET (it would be dropped)');
+    assert.ok(stub.queue.has(jti), 'the SET is still waiting');
+    assert.ok(await a.sessionTokens(person.localId), 'the tokens are still there');
+    await receiverA.pollOnce();
+    await receiverA.pollOnce();
+    assert.ok(stub.acked.includes(jti), 'A removed them and acknowledged');
+    assert.equal(await a.sessionTokens(person.localId), undefined);
+  });
+
+  it('a store error during removal leaves the SET, the tokens and the index row, and the redelivery removes them', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let failures = 1;
+    class Flaky extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && failures-- > 0) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Flaky(rows), cacheKeyProvider: keys });
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push(ids); });
+    await receiver.start();
+    receiver.stop();
+    const person = session('L-f1', 'fred', 'IDP-F1');
+    await rp.storeSession(person.localId, cachedFor(person, 'f1'));
+    await receiver.track(person);
+    const jti = deliver(stub, EVENT.credentialCompromise, userOf('fred'));
+    await receiver.pollOnce();
+    assert.ok(await rp.sessionTokens(person.localId), 'not removed yet');
+    assert.deepEqual(ended, [], 'the application was not told yet');
+    await receiver.pollOnce(); // redelivered: the index row is still there, so the session is found
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(person.localId), undefined);
+    assert.deepEqual(ended, [['L-f1']]);
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('a SET redelivered after it was applied is acknowledged and not applied again', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push(ids); });
+    await receiver.start();
+    receiver.stop();
+    const person = session('L-g1', 'gina', 'IDP-G1');
+    await rp.storeSession(person.localId, cachedFor(person, 'g1'));
+    await receiver.track(person);
+    const jti = deliver(stub, EVENT.accountPurged, userOf('gina'));
+    const token = stub.queue.get(jti)!;
+    await receiver.pollOnce();
+    await receiver.pollOnce(); // acknowledges
+    // The session comes back under the same id, and the transmitter delivers the same SET again.
+    await receiver.track(person);
+    stub.queue.set(jti, token);
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-g1']], 'applied once');
+    assert.ok(!stub.queue.has(jti), 'acknowledged again');
+  });
+
+  it('a stale index row does not remove the tokens of whoever signed in under the reused id since', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push(ids); });
+    await receiver.start();
+    receiver.stop();
+    const henry = session('L-reused', 'henry', 'IDP-H1');
+    await receiver.track(henry);
+    // The local id now holds iris's sign-in; the row for henry was never untracked.
+    const iris = session('L-reused', 'iris', 'IDP-I1');
+    await rp.storeSession('L-reused', cachedFor(iris, 'iris'));
+    deliver(stub, EVENT.accountDisabled, userOf('henry'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.equal((await rp.sessionTokens('L-reused'))?.subject, iris.person, 'iris keeps her tokens');
+    assert.deepEqual(ended, [], 'nothing of henry\'s was live');
+  });
+
+  it('untrack removes the tokens before the index row, so a failed removal leaves the session findable', async () => {
+    const rows = new Map<string, string>();
+    let failures = 1;
+    class Flaky extends SharedMapStore {
+      override async delete(slot: string): Promise<void> {
+        if (failures-- > 0) throw new Error('the store is unavailable');
+        return super.delete(slot);
+      }
+    }
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Flaky(rows), cacheKeyProvider: keys });
+    const receiver = receiverFor(rp);
+    const person = session('L-j1', 'jack', 'IDP-J1');
+    await rp.storeSession(person.localId, cachedFor(person, 'j1'));
+    await receiver.track(person);
+    await assert.rejects(receiver.untrack(person.localId), /unavailable/);
+    assert.ok(await rp.sessionTokens(person.localId), 'the tokens are still cached');
+    // The row is still there, so a revocation still finds it.
+    await receiver.start();
+    receiver.stop();
+    deliver(stub, EVENT.accountDisabled, userOf('jack'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(person.localId), undefined);
+  });
+
+  it('the memory index drops an expired row before a live one at its bound, and reports a live one it drops', () => {
+    const evicted: string[] = [];
+    const index = new MemorySessionIndex(3, { onEvict: (id) => { evicted.push(id); } });
+    index.add({ localId: 'live-oldest', person: 'p' });
+    index.add({ localId: 'expired-middle', person: 'p', expiresAt: new Date(Date.now() - 1000) });
+    index.add({ localId: 'live-newer', person: 'p', expiresAt: new Date(Date.now() + 3_600_000) });
+    index.add({ localId: 'fourth', person: 'p' });
+    assert.equal(index.size, 3);
+    assert.ok(index.get('live-oldest'), 'the oldest live row was kept; the expired one went');
+    assert.deepEqual(evicted, []);
+    index.add({ localId: 'fifth', person: 'p' });
+    assert.deepEqual(evicted, ['live-oldest'], 'no expired row left: the oldest live one went, and was reported');
+    assert.deepEqual(index.byPerson('p').sort(), ['fifth', 'fourth', 'live-newer']);
+  });
+
+  it('complete() with a receiver tracks before it caches, and caches nothing when tracking fails', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider, { signals: false }));
+    const tracked: string[] = [];
+    const ok = { track: (s: { localId: string }) => { tracked.push(s.localId); } };
+    const failing = { track: () => { throw new Error('the index is unavailable'); } };
+    const signInWith = async (session: string, receiver: { track(s: { localId: string }): unknown }) => {
+      const request = await rp.authorize();
+      const location = (await fetch(request.url, { redirect: 'manual' })).headers.get('location')!;
+      return rp.complete(new URL(location).searchParams, request, { session, receiver: receiver as never });
+    };
+    await signInWith('tracked-1', ok);
+    assert.deepEqual(tracked, ['tracked-1']);
+    assert.ok(await rp.sessionTokens('tracked-1'));
+    await assert.rejects(signInWith('untracked-1', failing), /unavailable/);
+    assert.equal(await rp.sessionTokens('untracked-1'), undefined, 'nothing cached that a revocation could not find');
   });
 
   it('the default memory index keeps nothing in the clear', () => {

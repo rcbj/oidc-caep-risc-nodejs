@@ -95,6 +95,12 @@ With a `SignalsReceiver` given `relyingParty`, these events remove the matching 
 | CAEP `credential-change`, `token-claims-change` | every session of the person | no: the tokens go, the next `accessToken` asks for a new sign-in |
 | RISC `identifier-changed`, **opt-in only** | every session of the person | no |
 
+Only CAEP `session-revoked` is narrowed to the provider session a complex subject names; every other event matches the user, so all of that person's sessions go.
+
+**Nothing is lost on a failure.** The tokens are removed first, before the application's `onEndSessions` is called and before the index row goes. If a removal cannot be done now — the store fails, the key provider fails, or the entry is under a key id this process does not have yet — the SET is neither acknowledged nor refused, so the transmitter delivers it again, and the index row is still there to find the session then. A SET already applied is recognised by its `jti` when it comes again, acknowledged, and not applied twice. The receiver removes a session's tokens through `relyingParty.removeSessionOf(session, subject)`, which deletes by compare-and-set and only when the cached tokens are that person's, so a stale index row never removes the tokens of whoever signed in under a reused session id since.
+
+**Sign-in and tracking:** `complete(query, request, { session, receiver })` tracks the session with the receiver before it caches the tokens, and caches nothing when `track()` fails. An application that tracks after `complete()` should call `removeSession(session)` when `track()` fails. The default `MemorySessionIndex` drops an expired row first at its size bound; when it must drop a live one, that session's tokens are removed too.
+
 `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`: the first two rows' events) replaces the token-removing list; `endOn` the ending one. An ending event still removes the tokens when `onEndSessions` throws. With no receiver, nothing here changes.
 
 **RISC `identifier-changed` is off by default**: the receiver does not request it (`DEFAULT_EVENTS_REQUESTED` is unchanged) and does not remove tokens on it. To opt in, request it and add it to `removeTokensOn`:
@@ -110,7 +116,7 @@ new SignalsReceiver({
 
 ## Redaction
 
-`util.inspect` and `String()` of an `OidcLogin` or an `AccessToken` show `[redacted]` in place of every token, so a log line or a debugger never prints one. `JSON.stringify` of them is unchanged and carries the tokens, because applications persist sign-in results with it; keep that output where you keep secrets. `util.inspect`, `JSON.stringify` and `String()` of a `RelyingParty`, its `config`, a key provider, a `MemoryTokenStore` and a `MemorySessionIndex` show `[redacted]` (or nothing) in place of every client secret, private key, cache key and entry. The members themselves are unchanged for the application to read. No log line or error message of the library carries a token.
+`util.inspect` and `String()` of an `OidcLogin` or an `AccessToken` show `[redacted]` in place of every token and of the application's session id, so a log line or a debugger never prints one. `JSON.stringify` of them is unchanged and carries the tokens, because applications persist sign-in results with it; keep that output where you keep secrets. `util.inspect`, `JSON.stringify` and `String()` of a `RelyingParty`, its `config`, a key provider, a `MemoryTokenStore` and a `MemorySessionIndex` show `[redacted]` (or nothing) in place of every client secret, private key, cache key and entry. The members themselves are unchanged for the application to read. No log line or error message of the library carries a token.
 
 ## Wiping
 

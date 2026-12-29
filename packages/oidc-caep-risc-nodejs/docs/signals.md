@@ -24,6 +24,8 @@ Pass `endOn` to choose a different set. The URIs are on `EVENT` in [the referenc
 
 With `relyingParty` set, the matching sessions' cached tokens are also removed, through the token store, so every process sharing it sees the removal: for every ending event (even when `onEndSessions` throws), and for CAEP `credential-change` and `token-claims-change`, which do not end the application's session but leave it with no tokens until the person signs in again. `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`) chooses that set.
 
+A removal that cannot be done now (a store or key error) leaves the SET unacknowledged, so it is delivered again; a SET already applied is acknowledged again and not applied twice. Pass `receiver` to `complete()` to track a session before its tokens are cached. See [The token cache](../../../docs/token-cache.md).
+
 RISC `identifier-changed` is opt-in: the receiver does not ask for it by default. To remove a person's cached tokens when their identifier changes, request it and add it to `removeTokensOn`:
 
 ```ts

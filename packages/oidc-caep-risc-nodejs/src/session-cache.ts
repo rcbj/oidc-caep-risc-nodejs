@@ -139,6 +139,22 @@ export class SessionCache {
     return read;
   }
 
+  /**
+   * What the slot holds, for a caller that must tell "no session" from "a session this process
+   * cannot read": `absent` (nothing, or a bad or expired entry, which is deleted), `unknown-key` (an
+   * envelope under a key id this process's provider does not know; kept), or the session. A key
+   * provider that fails throws, and the entry is kept. Never touches lastUsedAt.
+   */
+  async peek(session: string): Promise<{ kind: 'absent' } | { kind: 'unknown-key' } | { kind: 'session'; read: SessionRead }> {
+    const slot = await this.slot(session);
+    const raw = await this.#store.get(slot);
+    if (!raw) return { kind: 'absent' };
+    const decoded = await this.#decode(slot, raw);
+    if (decoded === 'unknown-key') return { kind: 'unknown-key' };
+    const read = await this.read(session, { touch: false });
+    return read ? { kind: 'session', read } : { kind: 'absent' };
+  }
+
   /** Writes a new sign-in over whatever the slot held. Returns the version written. */
   async write(session: string, tokens: CachedSession): Promise<string> {
     const slot = await this.slot(session);

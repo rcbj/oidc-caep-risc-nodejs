@@ -18,6 +18,7 @@ import { MemoryTokenStore, memoryStoreKeyProvider, type CachedSession, type Stor
 import { redactSecrets, redactTokens, type CacheKeyProvider } from './cache-crypto.ts';
 import { SessionCache, type SessionRead } from './session-cache.ts';
 import type { Jwk } from './ssf/jws.ts';
+import { trackedFromLogin, type TrackedSession } from './ssf/session-index.ts';
 
 /** An access token is renewed when it has this little time left. */
 const RENEW_BEFORE_MS = 30_000;
@@ -90,6 +91,14 @@ export interface CompleteOptions {
    * omitted, one is made and returned as {@link OidcLogin.session}.
    */
   session?: string;
+  /**
+   * The Shared Signals receiver that follows this application's sessions. When given, the session is
+   * tracked BEFORE its tokens are cached, and a track() that fails fails the sign-in with nothing
+   * cached, so there is never a cached session a revocation cannot find.
+   */
+  receiver?: { track(session: TrackedSession): unknown };
+  /** When the application's session ends anyway, for the receiver's index. */
+  sessionExpiresAt?: Date;
 }
 
 /** Options that are objects rather than configuration. */
@@ -209,14 +218,15 @@ export class RelyingParty {
 
   private constructor(config: ResolvedConfig, metadata: ProviderMetadata, key: SigningKey | undefined,
     dpop: DpopSigner | undefined, pep: EmbeddedPep | null, cache: SessionCache) {
-    this.config = config;
+    // A copy, so the redacting toJSON/inspect go on this relying party's configuration and never on
+    // an object the application passed in.
+    this.config = redactSecrets({ ...config }, 'ResolvedConfig');
     this.metadata = metadata;
     this.#key = key;
     this.#dpop = dpop;
     this.#encryptionKeys = config.encryptionKeys ?? [];
     this.#pep = pep;
     this.#cache = cache;
-    redactSecrets(config, 'ResolvedConfig');
     const shown = `RelyingParty { issuer: ${JSON.stringify(metadata.issuer)}, clientId: ${JSON.stringify(config.clientId)} }`;
     Object.defineProperties(this, {
       toString: { value: () => shown, enumerable: false },
@@ -466,6 +476,7 @@ export class RelyingParty {
     }
     const login = loginFrom(tokens, claims);
     const session = options.session ?? randomToken();
+    if (options.receiver) await options.receiver.track(trackedFromLogin(session, login, options.sessionExpiresAt));
     await this.#cache.write(session, cachedFrom(login));
     return redactTokens({ ...login, session }, 'OidcLogin');
   }
@@ -505,6 +516,32 @@ export class RelyingParty {
   async storeSession(session: string, tokens: CachedSession): Promise<void> {
     if (!session) throw new OidcError('config', 'storeSession needs a session id');
     await this.#cache.write(session, { ...tokens });
+  }
+
+  /**
+   * Forgets a session's tokens only if they are `subject`'s: what the Shared Signals receiver calls,
+   * so a stale index row cannot remove the tokens of whoever signed in under a reused session id
+   * since. Answers true when the session is gone (or was never there), false when it belongs to
+   * someone else and was kept. Deleted by compare-and-set against the entry read. Throws, keeping the
+   * entry, when the entry is under a key this process does not have or the key provider fails: the
+   * caller must try again later (the receiver leaves the event unacknowledged, so it comes back).
+   */
+  async removeSessionOf(session: string, subject: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const found = await this.#cache.peek(session);
+      if (found.kind === 'absent') return true;
+      if (found.kind === 'unknown-key') {
+        throw new OidcError('config', 'the cached session is under a cache key this process does not have; try again later');
+      }
+      if (found.read.tokens.subject !== subject) return false;
+      const flight = this.#renewing.get(session);
+      if (flight) {
+        flight.cancelled = true;
+        this.#renewing.delete(session);
+      }
+      if (await this.#cache.replace(session, found.read, null)) return true;
+    }
+    throw new OidcError('config', 'the cached session kept changing while it was being removed; try again later');
   }
 
   /** Forgets a session's tokens: at sign-out, or when a CAEP or RISC event ends the session. */

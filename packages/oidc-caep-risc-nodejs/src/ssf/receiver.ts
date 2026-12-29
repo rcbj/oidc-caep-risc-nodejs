@@ -64,6 +64,12 @@ export interface SignalsReceiverOptions {
    */
   relyingParty?: {
     removeSession(session: string): unknown;
+    /**
+     * Removes the session's tokens only if they are `subject`'s (see
+     * {@link RelyingParty.removeSessionOf}). Used when present; a relying party without it gets
+     * {@link removeSession}.
+     */
+    removeSessionOf?(session: string, subject: string): Promise<boolean>;
     pep?: {
       config(): { mode?: string; permitCacheMs?: number; application?: string };
       onPolicyEvent(payload: unknown): unknown;
@@ -129,6 +135,12 @@ interface StreamConfig {
   events_requested?: string[];
 }
 
+/** How many applied SETs are remembered, to recognise a redelivery. */
+const APPLIED_JTIS = 10_000;
+
+/** A SET that could not be applied now (a store or key error) and must come back: no ack, no setErrs. */
+class RetryLater extends Error {}
+
 export class SignalsReceiver {
   readonly #options: Omit<SignalsReceiverOptions, 'eventsRequested'> & {
     eventsRequested: string[];
@@ -152,6 +164,8 @@ export class SignalsReceiver {
   readonly #handlers = new Map<string, Array<(event: SignalEvent) => void | Promise<void>>>();
   /** Sessions this receiver follows, so Remove Subject does not depend on the index listing them. */
   readonly #followed = new Map<string, TrackedSession>();
+  /** The jti of every SET applied lately (bounded, oldest first), so a redelivery is not applied twice. */
+  readonly #applied = new Map<string, true>();
   /** Subject documents the transmitter accepted. The application's opaque subject is not one of them. */
   readonly #added = new Set<string>();
   readonly #addSubjects: boolean;
@@ -180,7 +194,15 @@ export class SignalsReceiver {
       eventsRequested,
       transmitter: trimTrailingSlashes(options.transmitter),
     };
-    this.#index = options.sessionIndex ?? new MemorySessionIndex();
+    // The default index drops a LIVE row only at its size bound, and then the session's tokens go
+    // too, so no cached session is left that a revocation could no longer find.
+    this.#index = options.sessionIndex ?? new MemorySessionIndex(100_000, {
+      onEvict: (localId) => {
+        void Promise.resolve(this.#options.relyingParty?.removeSession(localId)).catch((err: unknown) => {
+          this.#options.log.error(`ssf: removing the cached tokens of an evicted session failed: ${(err as Error).message}`);
+        });
+      },
+    });
     this.#addSubjects = options.addSubjects !== false && options.relyingParty?.config?.ssf?.addSubjects !== false;
     const pep = this.#pepWantingEvents();
     if (pep && !this.#options.eventsRequested.includes(POLICIES_CHANGED_EVENT)) {
@@ -228,10 +250,12 @@ export class SignalsReceiver {
 
   /** Forgets a local session, after a sign-out, and its cached tokens when `relyingParty` is set. */
   async untrack(localId: string): Promise<void> {
+    // The tokens go BEFORE the index row: if their removal fails, the row is still there, and an
+    // event (or the next untrack) can still find the session.
+    await this.#options.relyingParty?.removeSession(localId);
     const gone = this.#followed.get(localId);
     this.#followed.delete(localId);
     await this.#index.remove(localId);
-    await this.#options.relyingParty?.removeSession(localId);
     if (!gone) return;
     try {
       await this.#reconcile(gone);
@@ -447,10 +471,23 @@ export class SignalsReceiver {
     this.#reportPep(this.#pepStream);
     const body = (answer.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
+      // A SET redelivered after it was applied (its acknowledgement was lost) is acknowledged again,
+      // and not applied twice.
+      if (this.#applied.has(jti)) {
+        this.#ack.push(jti);
+        continue;
+      }
       try {
         await this.#handle(jti, token);
+        this.#remember(jti);
         this.#ack.push(jti);
       } catch (err) {
+        if (err instanceof RetryLater) {
+          // Neither acknowledged nor refused: the transmitter delivers it again, and the removal is
+          // tried again then (RFC 8936 drops a SET answered with an error).
+          this.#options.log.warn(`ssf: SET ${jti} left for redelivery: ${err.message}`);
+          continue;
+        }
         const description = (err as Error).message;
         this.#options.log.warn(`ssf: SET ${jti} refused: ${description}`);
         this.#errs[jti] = { err: err instanceof OidcError && err.code === 'signature' ? 'invalid_key' : 'invalid_request', description };
@@ -481,30 +518,52 @@ export class SignalsReceiver {
 
     for (const [type, body] of Object.entries(events)) {
       const subject = subjectOf(payload.sub_id ?? body?.subject, this.#config!.issuer);
-      const sessions = await this.#sessionsFor(type, subject);
+      let sessions: string[];
+      try {
+        sessions = await this.#sessionsFor(type, subject);
+      } catch (err) {
+        // The index could not answer (a store or key error): not "no sessions". Try again later.
+        throw new RetryLater(`the session index could not be read: ${(err as Error).message}`, { cause: err });
+      }
       const ends = this.#options.endOn.includes(type) && sessions.length > 0;
+      const removesTokens = sessions.length > 0 && (ends || this.#options.removeTokensOn.includes(type));
       const event: SignalEvent = {
         type, payload: body ?? {}, subject, jti, sessions, ended: ends,
         iat: typeof payload.iat === 'number' ? payload.iat : undefined,
         txn: typeof payload.txn === 'string' ? payload.txn : undefined,
       };
-      if (ends) {
+      // The tokens go first, before the application is told and before any index row goes: a removal
+      // that fails leaves everything as it was and the SET unacknowledged, so it comes back.
+      const stale: string[] = [];
+      if (removesTokens) {
+        for (const id of sessions) {
+          try {
+            if (!(await this.#removeTokens(id, subject))) stale.push(id);
+          } catch (err) {
+            throw new RetryLater(`removing the cached tokens of a session failed: ${(err as Error).message}`, { cause: err });
+          }
+        }
+      }
+      // A row whose local id now holds someone else's tokens is stale: forget it, leave the tokens.
+      for (const id of stale) {
+        this.#followed.delete(id);
+        await this.#index.remove(id);
+      }
+      const live = sessions.filter((id) => !stale.includes(id));
+      event.sessions = live;
+      if (ends && !live.length) event.ended = false;
+      if (event.ended) {
         try {
-          await this.#options.onEndSessions(sessions, event);
+          await this.#options.onEndSessions(live, event);
         } catch (err) {
           this.#options.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
           event.ended = false;
         }
         if (event.ended) {
-          for (const id of sessions) {
+          for (const id of live) {
             const gone = this.#followed.get(id);
             this.#followed.delete(id);
             await this.#index.remove(id);
-            try {
-              await this.#options.relyingParty?.removeSession(id);
-            } catch (err) {
-              this.#options.log.error(`ssf: removing the cached tokens of an ended session failed: ${(err as Error).message}`);
-            }
             if (gone) {
               try {
                 await this.#reconcile(gone);
@@ -512,17 +571,6 @@ export class SignalsReceiver {
                 this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
               }
             }
-          }
-        }
-      }
-      // The sessions' cached tokens go for every token-removing event, and for an ending event whose
-      // onEndSessions threw: the application's session may live on, its tokens do not.
-      if (!event.ended && sessions.length && (this.#options.removeTokensOn.includes(type) || this.#options.endOn.includes(type))) {
-        for (const id of sessions) {
-          try {
-            await this.#options.relyingParty?.removeSession(id);
-          } catch (err) {
-            this.#options.log.error(`ssf: removing the cached tokens of a session failed for ${type}: ${(err as Error).message}`);
           }
         }
       }
@@ -536,16 +584,38 @@ export class SignalsReceiver {
     }
   }
 
+  #remember(jti: string): void {
+    this.#applied.set(jti, true);
+    while (this.#applied.size > APPLIED_JTIS) {
+      const oldest = this.#applied.keys().next().value;
+      if (oldest === undefined) break;
+      this.#applied.delete(oldest);
+    }
+  }
+
+  /**
+   * Removes one session's cached tokens through the relying party: only if they are the tracked
+   * person's, when the relying party can check that. Answers false for a stale row (the local id
+   * now holds someone else's tokens, which are kept). Throws when it cannot tell (a key or store error).
+   */
+  async #removeTokens(localId: string, subject: SubjectRef): Promise<boolean> {
+    const rp = this.#options.relyingParty;
+    if (!rp) return true;
+    const person = (await this.#index.get?.(localId))?.person ?? this.#followed.get(localId)?.person ?? subject.person;
+    if (person && typeof rp.removeSessionOf === 'function') return rp.removeSessionOf(localId, person);
+    await rp.removeSession(localId);
+    return true;
+  }
+
   /**
    * The local sessions an event names. A session event with a provider session names only the local
    * sessions started from it; otherwise every local session of the person (by subject, then email).
    */
   async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (subject.idpSession) {
-      const found = await this.#index.byIdpSession(subject.idpSession);
-      if (found.length || type === EVENT.sessionRevoked) return found;
-    }
+    // Only CAEP session-revoked is about one provider session. Every other event is about the
+    // account, so a complex subject's `session` does not narrow it: every session of the user goes.
+    if (subject.idpSession && type === EVENT.sessionRevoked) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
     return [];
