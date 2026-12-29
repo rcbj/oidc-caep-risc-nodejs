@@ -122,9 +122,9 @@ export async function validateIdToken(token: string, checks: IdTokenChecks): Pro
   }
   const hmac = alg.startsWith('HS');
   if (hmac && !checks.clientSecret) throw new OidcError('config', `${alg} ID tokens need the client secret`);
-  // The signature, with node:crypto (ssf/jws.ts): the algorithm is the one allowed here, the key the
+  // The signature (ssf/jws.ts, by jose or the iya provider): the algorithm is the one allowed here, the key the
   // provider's by kid, an HMAC the client secret's.
-  const verified = verifyJws(token, checks.jwks, {
+  const verified = await verifyJws(token, checks.jwks, {
     algorithms: [alg],
     ...(hmac ? { secret: checks.clientSecret! } : {}),
     what: 'the ID token',

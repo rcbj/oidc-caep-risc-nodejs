@@ -195,7 +195,7 @@ export async function startProvider(): Promise<Stub> {
       const key = header.jwk as Jwk;
       if (!key || 'd' in key || 'priv' in key) return '!jwk';
       // The library's own verifier, which takes every algorithm the library signs with.
-      const { payload } = verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
+      const { payload } = await verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
       const htu = `${stub.url}${new URL(req.url ?? '/', stub.url).pathname}`;
       if (payload.htm !== req.method) return '!htm';
       if (payload.htu !== htu) return '!htu';
@@ -279,7 +279,7 @@ export async function startProvider(): Promise<Stub> {
         const header = decodeProtectedHeader(assertion);
         const alg = String(header.alg);
         if (stub.tokenAuthAlgs && !stub.tokenAuthAlgs.includes(alg)) return false;
-        const { payload } = verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
+        const { payload } = await verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
         if (payload.iss !== CLIENT || payload.sub !== CLIENT || payload.aud !== stub.url) return false;
         stub.assertionAlgs.push(alg);
         return true;
