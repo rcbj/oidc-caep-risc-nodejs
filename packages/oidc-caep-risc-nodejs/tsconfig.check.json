@@ -4,5 +4,5 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "test/decision-shape.ts"]
+  "include": ["src/**/*.ts", "test/decision-shape.ts", "test/store-compat.ts"]
 }

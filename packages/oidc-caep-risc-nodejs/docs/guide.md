@@ -111,7 +111,7 @@ The cache is this process's memory unless you pass a store. An application that 
 const rp = await RelyingParty.fromFile('oidc.json', { tokenStore: myRedisTokenStore });
 ```
 
-Concurrent `accessToken` calls for one session share one refresh, and a session removed while its refresh is out stays removed. That coordination is within one process: with a store shared by several processes, see the package README's *The session cache* and *Thread safety and several users*.
+Give a shared store a `cacheKeyProvider` too, so its entries are encrypted (the memory store always is), and a `compareAndSet`. Concurrent `accessToken` calls for one session share one refresh, a session removed while its refresh is out stays removed, in every process, and a session unused for 24 hours or 30 days after its sign-in is no session. See [The token cache](../../../docs/token-cache.md).
 
 `refresh` is still there for an application that keeps the tokens itself; pass the previous login so a new ID token is checked against the same subject.
 

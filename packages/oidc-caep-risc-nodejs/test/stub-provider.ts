@@ -94,6 +94,8 @@ const PERSISTENT = {
   /** The access token lifetime, in seconds. */
   expiresIn: 300,
   refreshFails: false,
+  /** Each refresh token works once: a refresh spends it, as a provider that rotates refresh tokens does. */
+  singleUseRefresh: false,
   /** How long the token endpoint waits before answering, in milliseconds: a slow provider. */
   tokenDelayMs: 0,
   /** The client's public keys for private_key_jwt; unset, the RS256 key behind clientPem. */
@@ -195,7 +197,7 @@ export async function startProvider(): Promise<Stub> {
       const key = header.jwk as Jwk;
       if (!key || 'd' in key || 'priv' in key) return '!jwk';
       // The library's own verifier, which takes every algorithm the library signs with.
-      const { payload } = verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
+      const { payload } = await verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
       const htu = `${stub.url}${new URL(req.url ?? '/', stub.url).pathname}`;
       if (payload.htm !== req.method) return '!htm';
       if (payload.htu !== htu) return '!htu';
@@ -279,7 +281,7 @@ export async function startProvider(): Promise<Stub> {
         const header = decodeProtectedHeader(assertion);
         const alg = String(header.alg);
         if (stub.tokenAuthAlgs && !stub.tokenAuthAlgs.includes(alg)) return false;
-        const { payload } = verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
+        const { payload } = await verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
         if (payload.iss !== CLIENT || payload.sub !== CLIENT || payload.aud !== stub.url) return false;
         stub.assertionAlgs.push(alg);
         return true;
@@ -403,6 +405,7 @@ export async function startProvider(): Promise<Stub> {
             if (stub.refreshFails) return json(400, { error: 'invalid_grant' });
             const row = refresh.get(params.get('refresh_token') ?? '');
             if (!row) return json(400, { error: 'invalid_grant' });
+            if (stub.singleUseRefresh) refresh.delete(params.get('refresh_token') ?? '');
             // The refreshed ID token carries the acr the stub is set to now, so a test can show that
             // the refresh path does not check acr again.
             const minted = await tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);

@@ -62,19 +62,19 @@ describe('signing', () => {
   });
 
   for (const alg of IYA_STS_ASYMMETRIC) {
-    it(`signs ${alg}, and the library's verifier accepts it`, () => {
+    it(`signs ${alg}, and the library's verifier accepts it`, async () => {
       const { key, privateJwk } = keyFor(alg);
       const rsa = /^(RS|PS)/.test(alg);
       const signer = rsa ? JwsSigningKey.load(privateJwk, { alg }) : key;
       assert.equal(signer.alg, alg);
       const token = signer.sign({ typ: 'JWT', kid: 'k' }, { iss: CLIENT });
-      const verified = verifyJws(token, [{ ...signer.publicJwk, kid: 'k' }], { algorithms: [alg] });
+      const verified = await verifyJws(token, [{ ...signer.publicJwk, kid: 'k' }], { algorithms: [alg] });
       assert.equal(verified.payload.iss, CLIENT);
       // A tampered signature does not verify.
       const parts = token.split('.');
       const sig = Buffer.from(parts[2]!, 'base64url');
       sig[10] ^= 1;
-      assert.throws(() => verifyJws(`${parts[0]}.${parts[1]}.${sig.toString('base64url')}`, [{ ...signer.publicJwk, kid: 'k' }], { algorithms: [alg] }));
+      await assert.rejects(async () => verifyJws(`${parts[0]}.${parts[1]}.${sig.toString('base64url')}`, [{ ...signer.publicJwk, kid: 'k' }], { algorithms: [alg] }));
       // The private JWK loads back to the same public key.
       assert.deepEqual(JwsSigningKey.load(privateJwk, rsa ? { alg } : {}).publicJwk.kty, signer.publicJwk.kty);
     });
@@ -104,7 +104,7 @@ describe('signing', () => {
     assert.throws(() => JwsSigningKey.load(pem('ml-dsa-44'), { alg: 'ML-DSA-65' }), /not ML-DSA-65/);
   });
 
-  it('signs the -03 composite form with a key in the -03 layout (x || y, bare scalar)', () => {
+  it('signs the -03 composite form with a key in the -03 layout (x || y, bare scalar)', async () => {
     const { privateJwk } = JwsSigningKey.generate('ML-DSA-44-ES256');
     const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }) as Jwk;
     const ml = Buffer.from(String(privateJwk.priv), 'base64url').subarray(0, 32);
@@ -118,7 +118,7 @@ describe('signing', () => {
     const token = old.sign({ kid: 'k' }, { a: 1 });
     // ML-DSA-44 2420 octets plus r || s 64.
     assert.equal(Buffer.from(token.split('.')[2]!, 'base64url').length, 2420 + 64);
-    verifyJws(token, [{ ...old.publicJwk, kid: 'k' }], { algorithms: ['ML-DSA-44-ES256'] });
+    await verifyJws(token, [{ ...old.publicJwk, kid: 'k' }], { algorithms: ['ML-DSA-44-ES256'] });
   });
 });
 
@@ -247,7 +247,7 @@ describe('decryption: iya-sts JWE vectors', () => {
       }
       if (v.as_signing_jwk) {
         // Nested: the inner ID Token verifies with the existing verifier.
-        const inner = verifyJws(opened.plaintext.toString('utf8'), [v.as_signing_jwk], { algorithms: [String(v.as_signing_jwk.alg)], what: 'the ID token' });
+        const inner = await verifyJws(opened.plaintext.toString('utf8'), [v.as_signing_jwk], { algorithms: [String(v.as_signing_jwk.alg)], what: 'the ID token' });
         assert.equal(inner.header.alg, 'ML-DSA-65');
       }
     });
