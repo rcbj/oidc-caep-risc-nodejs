@@ -1055,6 +1055,96 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.ok(await rp.sessionTokens(between.localId), 'one created between the first failure and the iat survives');
   });
 
+  it('a SET pushed out of the first-failure map does not get a new window when it fails again', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+    const clock = Date.now();
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: () => {},
+      pollIntervalMs: 60_000,
+      failingSetsSize: 1,
+      now: () => clock, // the clock never moves: no window ever runs out
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    const a = session('L-t1', 'tara', 'IDP-T1');
+    const b = session('L-u1', 'uma', 'IDP-U1');
+    for (const s of [a, b]) {
+      await rp.storeSession(s.localId, cachedFor(s, s.localId));
+      await receiver.track(s);
+    }
+    const setA = deliver(stub, EVENT.accountDisabled, userOf('tara'));
+    const setB = deliver(stub, EVENT.accountDisabled, userOf('uma'));
+    for (let poll = 0; poll < 4; poll++) await receiver.pollOnce();
+    assert.ok(setA in stub.errs, 'A, pushed out by B and failing again, was refused (and retry-listed)');
+    assert.ok(!(setB in stub.errs) && !stub.acked.includes(setB), 'B is still inside its window');
+  });
+
+  it('re-applying the retry list keeps to a budget, rotates, and logs running out once', async () => {
+    const calls: string[] = [];
+    const relyingParty = {
+      removeSession: async (id: string) => {
+        calls.push(id);
+        throw new Error('the store is unavailable');
+      },
+    };
+    const warnings: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: relyingParty as never,
+      addSubjects: false,
+      onEndSessions: () => {},
+      pollIntervalMs: 60_000,
+      sessionIndexSize: 1,
+      log: { info() {}, warn(line: string) { warnings.push(line); }, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce(); // the poll start() began
+    const ids = Array.from({ length: 151 }, (_, i) => `L-v${String(i).padStart(3, '0')}`);
+    for (const id of ids) await receiver.track(session(id, 'vic', `IDP-${id}`));
+    await new Promise((resolve) => setImmediate(resolve));
+    const evicted = ids.slice(0, 150);
+    assert.deepEqual(calls, evicted, 'each eviction tried once and listed');
+    calls.length = 0;
+    await receiver.pollOnce();
+    assert.deepEqual(calls, evicted.slice(0, 100), 'one pass tries exactly the budget');
+    calls.length = 0;
+    await receiver.pollOnce();
+    assert.deepEqual(calls, [...evicted.slice(100), ...evicted.slice(0, 50)], 'the next pass starts after them');
+    assert.equal(warnings.filter((line) => /did not fit in one pass/.test(line)).length, 1, 'logged once');
+  });
+
+  it('track() counts a session as new when the index cannot read it back', async () => {
+    const index = new MemorySessionIndex();
+    const failing = Object.assign(Object.create(index) as MemorySessionIndex, {
+      add: (s: Parameters<MemorySessionIndex['add']>[0]) => index.add(s),
+      get: () => { throw new Error('the index is unavailable'); },
+    });
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      addSubjects: false,
+      onEndSessions: () => {},
+      sessionIndex: failing,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    assert.equal(await receiver.track(session('L-w1', 'wes', 'IDP-W1')), true);
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

@@ -115,6 +115,12 @@ export interface SignalsReceiverOptions {
   retryWindowMs?: number;
   /** The most events (and evicted sessions) held for retry; the oldest is dropped, and logged, beyond it. Default 10000. */
   retryListSize?: number;
+  /**
+   * The most SETs whose first failure is remembered while they wait inside retryWindowMs. One pushed
+   * out by newer failures is treated as past the window when it fails again: refused and retry-listed,
+   * never given a new window. Default 10000.
+   */
+  failingSetsSize?: number;
   /** The default session index's size bound. Default 100000. */
   sessionIndexSize?: number;
   /**
@@ -157,6 +163,10 @@ interface StreamConfig {
 /** How many applied SETs are remembered, to recognise a redelivery. */
 const APPLIED_JTIS = 10_000;
 
+/** At most this many retry-list items per pass, and at most this long. */
+const RETRY_BUDGET_ITEMS = 100;
+const RETRY_BUDGET_MS = 2_000;
+
 /** A SET that could not be applied now (a store or key error) and must come back: no ack, no setErrs. */
 class RetryLater extends Error {}
 
@@ -177,6 +187,7 @@ export class SignalsReceiver {
     maxEvents: number;
     retryWindowMs: number;
     retryListSize: number;
+    failingSetsSize: number;
     retryClockSkewMs: number;
     now: () => number;
     log: Pick<Console, 'info' | 'warn' | 'error'>;
@@ -199,8 +210,15 @@ export class SignalsReceiver {
   readonly #applied = new Map<string, true>();
   /** SETs left unacknowledged: when each first failed, and which of its events were applied. Bounded. */
   readonly #failing = new Map<string, { at: number; done: Set<string> }>();
+  /**
+   * SETs pushed out of #failing by newer failures, with when they first failed: past the window
+   * already, whatever their next failure says. Bounded like #failing.
+   */
+  readonly #pastWindow = new Map<string, number>();
   /** Events and evicted sessions still to apply, oldest first. Bounded by retryListSize. */
   #retry: RetryItem[] = [];
+  /** Whether the retry budget's running out has been logged since the list last drained within it. */
+  #budgetLogged = false;
   /** Subject documents the transmitter accepted. The application's opaque subject is not one of them. */
   readonly #added = new Set<string>();
   readonly #addSubjects: boolean;
@@ -226,6 +244,7 @@ export class SignalsReceiver {
       maxEvents: 50,
       retryWindowMs: 900_000,
       retryListSize: 10_000,
+      failingSetsSize: 10_000,
       retryClockSkewMs: 60_000,
       now: Date.now,
       log: console,
@@ -278,7 +297,15 @@ export class SignalsReceiver {
   async track(given: TrackedSession): Promise<boolean> {
     const session: TrackedSession = given.createdAt ? given : { ...given, createdAt: new Date(this.#options.now()) };
     const previous = this.#followed.get(session.localId);
-    const known = !!previous || !!(await this.#index.get?.(session.localId));
+    let known = !!previous;
+    if (!known) {
+      try {
+        known = !!(await this.#index.get?.(session.localId));
+      } catch {
+        // An index that cannot read the row back now: the session counts as not known (a new one).
+        known = false;
+      }
+    }
     this.#followed.set(session.localId, session);
     try {
       await this.#index.add(session);
@@ -561,14 +588,23 @@ export class SignalsReceiver {
    */
   #failed(jti: string, payload: SetPayload, done: Set<string>, failing: { at: number; done: Set<string> } | undefined): void {
     const now = this.#options.now();
-    const first = failing?.at ?? now;
-    if (now - first < this.#options.retryWindowMs) {
+    const evictedAt = failing ? undefined : this.#pastWindow.get(jti);
+    if (evictedAt !== undefined) this.#pastWindow.delete(jti);
+    const first = failing?.at ?? evictedAt ?? now;
+    // A SET forgotten from #failing is past the window: it does not get a new one.
+    if (evictedAt === undefined && now - first < this.#options.retryWindowMs) {
       if (!failing) {
         this.#failing.set(jti, { at: first, done });
-        while (this.#failing.size > APPLIED_JTIS) {
-          const oldest = this.#failing.keys().next().value;
-          if (oldest === undefined) break;
+        while (this.#failing.size > this.#options.failingSetsSize) {
+          const [oldest, entry] = this.#failing.entries().next().value ?? [];
+          if (oldest === undefined || !entry) break;
           this.#failing.delete(oldest);
+          this.#pastWindow.set(oldest, entry.at);
+          while (this.#pastWindow.size > this.#options.failingSetsSize) {
+            const gone = this.#pastWindow.keys().next().value;
+            if (gone === undefined) break;
+            this.#pastWindow.delete(gone);
+          }
         }
       }
       return;
@@ -591,13 +627,21 @@ export class SignalsReceiver {
     }
   }
 
-  /** Applies the retry list again; an item leaves it when it succeeds. Run at the start of every poll. */
+  /**
+   * Applies the retry list again; an item leaves it when it succeeds. Run at the start of every poll,
+   * within a budget (RETRY_BUDGET_ITEMS items or RETRY_BUDGET_MS, whichever comes first): the items
+   * are taken from the front and one that fails goes to the back, so the next call starts after the
+   * ones this call tried. Running out of budget is logged once until the list drains within it.
+   */
   async #applyRetries(): Promise<void> {
     if (!this.#retry.length) return;
+    const started = this.#options.now();
     const items = this.#retry;
     this.#retry = [];
-    const kept: RetryItem[] = [];
-    for (const item of items) {
+    let tried = 0;
+    while (tried < items.length && tried < RETRY_BUDGET_ITEMS && this.#options.now() - started < RETRY_BUDGET_MS) {
+      const item = items[tried]!;
+      tried += 1;
       try {
         if (item.kind === 'evicted') await this.#options.relyingParty?.removeSession(item.localId);
         else {
@@ -606,12 +650,27 @@ export class SignalsReceiver {
           this.#remember(item.jti);
         }
       } catch {
-        kept.push(item);
+        this.#retry.push(item);
       }
     }
-    // Items added while this ran (an eviction) stay after the ones kept.
-    this.#retry = [...kept, ...this.#retry];
-    while (this.#retry.length > this.#options.retryListSize) this.#retry.shift();
+    const untried = items.slice(tried);
+    if (untried.length) {
+      if (!this.#budgetLogged) {
+        this.#budgetLogged = true;
+        this.#options.log.warn('ssf: the retry list did not fit in one pass; the rest is tried at the next poll');
+      }
+    } else {
+      this.#budgetLogged = false;
+    }
+    // The untried first, then the ones tried and failed, then items added while this ran (an eviction).
+    const failedAgain = this.#retry;
+    this.#retry = [...untried, ...failedAgain];
+    let trimmed = 0;
+    while (this.#retry.length > this.#options.retryListSize) {
+      this.#retry.shift();
+      trimmed += 1;
+    }
+    if (trimmed) this.#options.log.error('ssf: the retry list is full; its oldest items were dropped');
   }
 
   /** Verifies a SET and answers its claims. */
