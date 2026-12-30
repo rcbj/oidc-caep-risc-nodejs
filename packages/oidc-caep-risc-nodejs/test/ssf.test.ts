@@ -1145,6 +1145,47 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.equal(await receiver.track(session('L-w1', 'wes', 'IDP-W1')), true);
   });
 
+  it('a SET issued longer ago than the window is refused at its first failure and applied later from the retry list', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let broken = true;
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && broken) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+    const issued = Date.now();
+    const clock = issued + 20 * 60_000; // twenty minutes after the SET's iat
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce(); // the poll start() began
+    const xavi = { ...session('L-x1', 'xavi', 'IDP-X1'), createdAt: new Date(issued - 60_000) };
+    await rp.storeSession(xavi.localId, cachedFor(xavi, 'x1'));
+    await receiver.track(xavi);
+    const jti = deliver(stub, EVENT.accountDisabled, userOf('xavi'));
+    await receiver.pollOnce(); // its first failure here
+    await receiver.pollOnce(); // the refusal reaches the transmitter
+    assert.ok(jti in stub.errs, 'refused at once: no fresh window');
+    assert.ok(await rp.sessionTokens(xavi.localId));
+    broken = false;
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(xavi.localId), undefined, 'applied from the retry list');
+    assert.deepEqual(ended, [['L-x1']]);
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

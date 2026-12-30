@@ -591,8 +591,10 @@ export class SignalsReceiver {
     const evictedAt = failing ? undefined : this.#pastWindow.get(jti);
     if (evictedAt !== undefined) this.#pastWindow.delete(jti);
     const first = failing?.at ?? evictedAt ?? now;
-    // A SET forgotten from #failing is past the window: it does not get a new one.
-    if (evictedAt === undefined && now - first < this.#options.retryWindowMs) {
+    // A SET forgotten from #failing is past the window: it does not get a new one. Nor does a SET
+    // issued longer ago than the window, whether or not this receiver saw it fail before.
+    const issuedLongAgo = typeof payload.iat === 'number' && now - payload.iat * 1000 > this.#options.retryWindowMs;
+    if (evictedAt === undefined && !issuedLongAgo && now - first < this.#options.retryWindowMs) {
       if (!failing) {
         this.#failing.set(jti, { at: first, done });
         while (this.#failing.size > this.#options.failureTrackSize) {
