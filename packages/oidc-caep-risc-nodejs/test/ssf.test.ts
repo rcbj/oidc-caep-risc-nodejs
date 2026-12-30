@@ -295,6 +295,79 @@ describe('subjects on the stream', () => {
     }
   });
 
+  it('names a session\'s email in Add Subject only when the email is verified', async () => {
+    const subjects: Array<Record<string, string>> = [];
+    let base = '';
+    const server = http.createServer((req, res) => {
+      let text = '';
+      req.on('data', (chunk) => { text += chunk; });
+      req.on('end', () => {
+        const out = (status: number, body?: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' });
+          res.end(body === undefined ? '' : JSON.stringify(body));
+        };
+        const url = new URL(req.url ?? '/', base);
+        if (url.pathname === '/.well-known/ssf-configuration') {
+          return out(200, {
+            issuer: base, jwks_uri: `${base}/jwks`, configuration_endpoint: `${base}/ssf/stream`,
+            add_subject_endpoint: `${base}/ssf/add`, remove_subject_endpoint: `${base}/ssf/remove`,
+            delivery_methods_supported: ['urn:ietf:rfc:8936'],
+          });
+        }
+        if (url.pathname === '/jwks') return out(200, { keys: [jwk] });
+        if (url.pathname === '/ssf/stream' && req.method === 'GET') return out(200, []);
+        if (url.pathname === '/ssf/stream' && req.method === 'POST') {
+          const body = JSON.parse(text) as { events_requested: string[] };
+          return out(201, {
+            stream_id: 'email-1', iss: base, aud: 'my-app',
+            delivery: { method: 'urn:ietf:rfc:8936', endpoint_url: `${base}/ssf/poll` },
+            events_requested: body.events_requested, events_delivered: body.events_requested,
+          });
+        }
+        if (url.pathname === '/ssf/add') {
+          subjects.push((JSON.parse(text) as { subject: Record<string, string> }).subject);
+          return out(200, { ok: true });
+        }
+        if (url.pathname === '/ssf/remove') return out(204);
+        if (url.pathname === '/ssf/poll') return out(200, { sets: {} });
+        return out(404, { error: 'not_found' });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const receiver = new SignalsReceiver({
+      transmitter: base,
+      pollIntervalMs: 60_000,
+      onEndSessions: () => {},
+      log: { info() {}, warn() {}, error() {} },
+      relyingParty: { removeSession() {} },
+    });
+    const emails = () => subjects.filter((item) => item.format === 'email').map((item) => item.email);
+    try {
+      await receiver.start();
+      // Sessions known only by an email: the email is the only subject there could be.
+      await receiver.track({ localId: 'E1', email: 'Missing@Example.test' });
+      await receiver.track({ localId: 'E2', email: 'False@Example.test', emailVerified: false });
+      assert.deepEqual(emails(), [], 'no Add Subject names an unverified email');
+      await receiver.track({ localId: 'E3', email: 'Verified@Example.test', emailVerified: true });
+      assert.deepEqual(emails(), ['verified@example.test'], 'a verified one is named');
+      // A sign-in with email_verified missing or false is named by its sub, never its email.
+      for (const [id, claims] of [['E4', {}], ['E5', { email_verified: false }]] as const) {
+        const login = {
+          subject: `urn:uuid:${id}`, issuer: base, email: `${id}@example.test`,
+          claims: { sub: `urn:uuid:${id}`, email: `${id}@example.test`, ...claims },
+          accessToken: 'at', idToken: 'id', tokenType: 'Bearer',
+        } as OidcLogin;
+        await receiver.track(trackedFromLogin(id, login));
+      }
+      assert.deepEqual(emails(), ['verified@example.test']);
+      assert.deepEqual(subjects.filter((item) => item.format === 'iss_sub').map((item) => item.sub), ['urn:uuid:E4', 'urn:uuid:E5']);
+    } finally {
+      receiver.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('patches a reused stream and still starts when the transmitter refuses', async () => {
     const notes: string[] = [];
     let patched = false;
