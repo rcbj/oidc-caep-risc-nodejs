@@ -14,6 +14,7 @@ import {
 } from '../src/index.ts';
 import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
 import { SharedMapStore } from './shared-store.ts';
+import { hashedSlot } from '../src/index.ts';
 import type { StoredSession } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
@@ -939,6 +940,120 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       assert.ok(await rp.sessionTokens(late.localId), '90 s after the iat survives');
     });
   }
+
+  it('when one of two removals fails, the one removed is reported at once, and the redelivery reports only the other', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    const failing = new Set<string>();
+    class FailsFor extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && failing.has(slot)) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new FailsFor(rows), cacheKeyProvider: keys });
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push([...ids]); });
+    await receiver.start();
+    receiver.stop();
+    const first = session('L-q1', 'quinn', 'IDP-Q1');
+    const second = session('L-q2', 'quinn', 'IDP-Q2');
+    for (const s of [first, second]) {
+      await rp.storeSession(s.localId, cachedFor(s, s.localId));
+      await receiver.track(s);
+    }
+    failing.add(hashedSlot(second.localId, keys.indexKey()));
+    const jti = deliver(stub, EVENT.accountDisabled, userOf('quinn'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    await receiver.pollOnce(); // delivered again while it still fails
+    assert.deepEqual(ended, [['L-q1']], 'the session already removed is reported, once, before the SET is left');
+    assert.equal(await rp.sessionTokens(first.localId), undefined);
+    assert.ok(await rp.sessionTokens(second.localId));
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'not acknowledged');
+    failing.clear();
+    await receiver.pollOnce(); // redelivered
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-q1'], ['L-q2']], 'the redelivery reports only the other');
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('a removal pass goes on past a session under an unknown key, removes the readable one, and raises once', async () => {
+    const rows = new Map<string, string>();
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const writerK2 = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
+    const reader = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    const unreadable = session('L-r1', 'rory', 'IDP-R1');
+    const readable = session('L-r2', 'rory', 'IDP-R2');
+    await writerK2.storeSession(unreadable.localId, cachedFor(unreadable, 'r1')); // under k2
+    await reader.storeSession(readable.localId, cachedFor(readable, 'r2')); // under k1
+    const ended: string[][] = [];
+    const warnings: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: reader,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+      pollIntervalMs: 60_000,
+      log: { info() {}, warn(line: string) { warnings.push(line); }, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    for (const s of [unreadable, readable]) await receiver.track(s);
+    const jti = deliver(stub, EVENT.accountDisabled, userOf('rory'));
+    await receiver.pollOnce();
+    assert.equal(await writerK2.sessionTokens(readable.localId), undefined, 'the readable one is removed in the same pass');
+    assert.ok(await writerK2.sessionTokens(unreadable.localId), 'the unreadable one is kept');
+    assert.deepEqual(ended, [['L-r2']], 'one report, for the one removed');
+    await receiver.pollOnce();
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'raised: left for redelivery');
+  });
+
+  it('a retried event is bounded by its first failure when its iat is later', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let broken = true;
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && broken) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys });
+    // This receiver's clock is ten minutes behind the transmitter's: the SET's iat is after its first failure here.
+    const firstFailure = Date.now() - 600_000;
+    let clock = firstFailure;
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await receiver.start();
+    receiver.stop();
+    const before = { ...session('L-s0', 'sam', 'IDP-S0'), createdAt: new Date(firstFailure - 60_000) };
+    await rp.storeSession(before.localId, cachedFor(before, 's0'));
+    await receiver.track(before);
+    deliver(stub, EVENT.accountDisabled, userOf('sam'));
+    await receiver.pollOnce(); // first failure, at firstFailure
+    const between = { ...session('L-s1', 'sam', 'IDP-S1'), createdAt: new Date(firstFailure + 300_000) };
+    await rp.storeSession(between.localId, cachedFor(between, 's1'));
+    await receiver.track(between);
+    clock += 900_000;
+    await receiver.pollOnce(); // refused and retry-listed
+    broken = false;
+    await receiver.pollOnce();
+    assert.equal(await rp.sessionTokens(before.localId), undefined, 'the session from before the failure is ended');
+    assert.ok(await rp.sessionTokens(between.localId), 'one created between the first failure and the iat survives');
+  });
 
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();

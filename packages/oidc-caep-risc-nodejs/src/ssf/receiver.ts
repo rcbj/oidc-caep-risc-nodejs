@@ -576,7 +576,11 @@ export class SignalsReceiver {
     this.#failing.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the event could not be applied; it is held for retry' };
     this.#options.log.error('ssf: a SET could not be applied within the retry window; it was refused and its events are held for retry');
-    this.#enqueue({ kind: 'event', jti, payload, done, iat: typeof payload.iat === 'number' ? payload.iat : undefined });
+    // The earlier of the SET's iat and its first failure, so a skewed or missing iat cannot widen
+    // what a late re-application ends.
+    const failedAt = Math.floor(first / 1000);
+    const iat = typeof payload.iat === 'number' ? Math.min(payload.iat, failedAt) : failedAt;
+    this.#enqueue({ kind: 'event', jti, payload, done, iat });
   }
 
   #enqueue(item: RetryItem): void {
@@ -658,53 +662,53 @@ export class SignalsReceiver {
         iat: typeof payload.iat === 'number' ? payload.iat : undefined,
         txn: typeof payload.txn === 'string' ? payload.txn : undefined,
       };
-      // The tokens go first, before the application is told and before any index row goes: a removal
-      // that fails leaves everything as it was and the SET unacknowledged, so it comes back.
-      const stale: string[] = [];
+      // Session by session: its tokens go first, then (for an ending event) its index row, so a
+      // session whose tokens are still cached is always still findable. The pass goes on past a
+      // session it cannot remove now (a store or key error) and raises once at the end. A session
+      // removed before the failure has left the index, so a redelivery would not find it again: the
+      // application is told about those now, before the SET goes the redelivery and retry-list way.
+      const removed: string[] = [];
+      let failure: unknown;
       if (removesTokens) {
         for (const id of sessions) {
+          let mine: boolean;
           try {
-            if (!(await this.#removeTokens(id, subject))) stale.push(id);
+            mine = await this.#removeTokens(id, subject);
           } catch (err) {
-            throw new RetryLater(`removing the cached tokens of a session failed: ${(err as Error).message}`, { cause: err });
+            failure ??= err;
+            continue;
           }
-        }
-      }
-      // A row whose local id now holds someone else's tokens is stale: forget it, leave the tokens.
-      for (const id of stale) {
-        this.#followed.delete(id);
-        await this.#index.remove(id);
-      }
-      const live = sessions.filter((id) => !stale.includes(id));
-      event.sessions = live;
-      if (ends && !live.length) event.ended = false;
-      if (event.ended) {
-        // The library's own removals come first: the index rows go before the application is told,
-        // so its callback failing cannot leave them. A failure of THESE is retried like a token
-        // removal; a failure of the application's callback is logged and the SET acknowledged.
-        for (const id of live) {
-          const gone = this.#followed.get(id);
-          try {
-            await this.#index.remove(id);
-          } catch (err) {
-            throw new RetryLater(`removing a session index row failed: ${(err as Error).message}`, { cause: err });
-          }
-          this.#followed.delete(id);
-          if (gone) {
+          if (!mine || ends) {
+            // A row whose local id now holds someone else's tokens is stale: forget it, leave the tokens.
+            const gone = this.#followed.get(id);
             try {
-              await this.#reconcile(gone);
+              await this.#index.remove(id);
             } catch (err) {
-              this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
+              failure ??= err;
+              continue;
+            }
+            this.#followed.delete(id);
+            if (mine && gone) {
+              try {
+                await this.#reconcile(gone);
+              } catch (err) {
+                this.#note(`ssf: Remove Subject failed: ${(err as Error).message}`);
+              }
             }
           }
-        }
-        try {
-          await this.#options.onEndSessions(live, event);
-        } catch {
-          this.#options.log.error('ssf: the application\'s onEndSessions threw; the cached tokens and index rows were removed and the SET is acknowledged');
-          event.ended = false;
+          if (mine) removed.push(id);
         }
       }
+      if (failure !== undefined) {
+        if (ends && removed.length) await this.#tellEnded(removed, { ...event, sessions: removed });
+        throw new RetryLater(`removing the cached tokens of a session failed: ${(failure as Error).message}`, { cause: failure });
+      }
+      const live = removesTokens ? removed : sessions;
+      event.sessions = live;
+      if (ends && !live.length) event.ended = false;
+      // The library's own removals are done; a failure of the application's callback is logged and the
+      // SET acknowledged.
+      if (event.ended && !(await this.#tellEnded(live, event))) event.ended = false;
       for (const handler of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
         try {
           await handler(event);
@@ -713,6 +717,17 @@ export class SignalsReceiver {
         }
       }
       done.add(type);
+    }
+  }
+
+  /** Calls onEndSessions; a throw is logged with a fixed text and swallowed. Answers whether it returned. */
+  async #tellEnded(ids: string[], event: SignalEvent): Promise<boolean> {
+    try {
+      await this.#options.onEndSessions(ids, event);
+      return true;
+    } catch {
+      this.#options.log.error('ssf: the application\'s onEndSessions threw; the cached tokens and index rows were removed and the SET is acknowledged');
+      return false;
     }
   }
 
