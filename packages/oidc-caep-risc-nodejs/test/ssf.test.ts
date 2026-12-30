@@ -1073,7 +1073,7 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       addSubjects: false,
       onEndSessions: () => {},
       pollIntervalMs: 60_000,
-      failingSetsSize: 1,
+      failureTrackSize: 1,
       now: () => clock, // the clock never moves: no window ever runs out
       log: { info() {}, warn() {}, error() {} },
     });

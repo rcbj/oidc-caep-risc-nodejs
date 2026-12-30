@@ -120,7 +120,7 @@ export interface SignalsReceiverOptions {
    * out by newer failures is treated as past the window when it fails again: refused and retry-listed,
    * never given a new window. Default 10000.
    */
-  failingSetsSize?: number;
+  failureTrackSize?: number;
   /** The default session index's size bound. Default 100000. */
   sessionIndexSize?: number;
   /**
@@ -187,7 +187,7 @@ export class SignalsReceiver {
     maxEvents: number;
     retryWindowMs: number;
     retryListSize: number;
-    failingSetsSize: number;
+    failureTrackSize: number;
     retryClockSkewMs: number;
     now: () => number;
     log: Pick<Console, 'info' | 'warn' | 'error'>;
@@ -244,7 +244,7 @@ export class SignalsReceiver {
       maxEvents: 50,
       retryWindowMs: 900_000,
       retryListSize: 10_000,
-      failingSetsSize: 10_000,
+      failureTrackSize: 10_000,
       retryClockSkewMs: 60_000,
       now: Date.now,
       log: console,
@@ -595,12 +595,12 @@ export class SignalsReceiver {
     if (evictedAt === undefined && now - first < this.#options.retryWindowMs) {
       if (!failing) {
         this.#failing.set(jti, { at: first, done });
-        while (this.#failing.size > this.#options.failingSetsSize) {
+        while (this.#failing.size > this.#options.failureTrackSize) {
           const [oldest, entry] = this.#failing.entries().next().value ?? [];
           if (oldest === undefined || !entry) break;
           this.#failing.delete(oldest);
           this.#pastWindow.set(oldest, entry.at);
-          while (this.#pastWindow.size > this.#options.failingSetsSize) {
+          while (this.#pastWindow.size > this.#options.failureTrackSize) {
             const gone = this.#pastWindow.keys().next().value;
             if (gone === undefined) break;
             this.#pastWindow.delete(gone);
