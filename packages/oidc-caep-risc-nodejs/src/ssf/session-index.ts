@@ -14,6 +14,11 @@ export interface TrackedSession {
   person?: string | undefined;
   /** The person's email, for an event whose subject is an `email`. Compared without case. */
   email?: string | undefined;
+  /**
+   * Whether the provider verified `email` (`email_verified` is the boolean true). An event that names
+   * an email matches only a session whose email was verified.
+   */
+  emailVerified?: boolean | undefined;
   /** The provider's session id: the ID token `sid`. */
   idpSession?: string | undefined;
   /** When the application's session ends anyway; the index forgets it then. */
@@ -156,6 +161,7 @@ export class MemorySessionIndex implements SessionIndex {
       localId: session.localId,
       ...(session.person !== undefined ? { person: session.person } : {}),
       ...(email !== undefined ? { email } : {}),
+      ...(session.emailVerified === true ? { emailVerified: true } : {}),
       ...(session.idpSession !== undefined ? { idpSession: session.idpSession } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(session.createdAt ? { createdAt: session.createdAt.getTime() } : {}),
@@ -163,7 +169,8 @@ export class MemorySessionIndex implements SessionIndex {
     this.#rows.delete(slot);
     this.#rows.set(slot, {
       person: session.person !== undefined ? this.#hash('person', session.person) : undefined,
-      email: email !== undefined ? this.#hash('email', email) : undefined,
+      // Looked up by email only when the email was verified.
+      email: email !== undefined && session.emailVerified === true ? this.#hash('email', email) : undefined,
       idpSession: session.idpSession !== undefined ? this.#hash('idp', session.idpSession) : undefined,
       expiresAt,
       sealed: seal(stored, '1', this.#keys.current(), INDEX_NAMESPACE, slot),
@@ -271,12 +278,25 @@ export class MemorySessionIndex implements SessionIndex {
   }
 }
 
-/** What an OpenID Connect sign-in says about the session, for the index. */
-export function trackedFromLogin(localId: string, login: OidcLogin, expiresAt?: Date): TrackedSession {
+/**
+ * What an OpenID Connect sign-in says about the session, for the index. The email is marked verified
+ * only when the ID token's claims (or `userinfo`, for the email it names) carry `email_verified`
+ * as the boolean true.
+ */
+export function trackedFromLogin(localId: string, login: OidcLogin, expiresAt?: Date,
+  userinfo?: Record<string, unknown>): TrackedSession {
+  let email = login.email;
+  let emailVerified = !!email && login.claims?.email_verified === true;
+  if (!emailVerified && userinfo && userinfo.sub === login.subject && typeof userinfo.email === 'string'
+    && userinfo.email_verified === true) {
+    email = userinfo.email;
+    emailVerified = true;
+  }
   return {
     localId,
     person: login.subject,
-    ...(login.email ? { email: login.email } : {}),
+    ...(email ? { email } : {}),
+    ...(email && emailVerified ? { emailVerified: true } : {}),
     ...(login.sid ? { idpSession: login.sid } : {}),
     ...(expiresAt ? { expiresAt } : {}),
   };

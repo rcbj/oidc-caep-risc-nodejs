@@ -905,12 +905,26 @@ export class SignalsReceiver {
     // account, so a complex subject's `session` does not narrow it: every session of the user goes.
     if (subject.idpSession && type === EVENT.sessionRevoked) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
-    if (subject.email) return this.#index.byEmail(subject.email);
+    if (subject.email) return this.#verifiedOnly(await this.#index.byEmail(subject.email));
     // An account event that names only a provider session is about the people whose sessions came
     // from it: every session of each of them goes. Only when no owner is known do just the sessions
     // started from that provider session go.
     if (subject.idpSession) return this.#ownersSessions(await this.#index.byIdpSession(subject.idpSession));
     return [];
+  }
+
+  /**
+   * The sessions among `ids` whose email was verified, as tracked here or as the index reads it back.
+   * One whose row says nothing about it (an index of the application's own, an older row) is not
+   * matched by email; it is still matched by its person and its provider session.
+   */
+  async #verifiedOnly(ids: string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const id of ids) {
+      const tracked = this.#followed.get(id) ?? (await this.#index.get?.(id));
+      if (tracked?.emailVerified === true) out.push(id);
+    }
+    return out;
   }
 
   /** Every session of the people who own `ids`; `ids` themselves when no owner is known. */
@@ -1035,7 +1049,7 @@ export class SignalsReceiver {
       if (!issuer) return undefined;
       return { format: 'iss_sub', iss: issuer, sub: session.person };
     }
-    if (session.email) return { format: 'email', email: session.email.toLowerCase() };
+    if (session.email && session.emailVerified === true) return { format: 'email', email: session.email.toLowerCase() };
     return undefined;
   }
 

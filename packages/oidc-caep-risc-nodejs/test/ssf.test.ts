@@ -9,8 +9,8 @@ import { after, before, describe, it } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
 import {
-  DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, MemorySessionIndex, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, SignalsReceiver, StaticCacheKeyProvider, subjectOf,
-  type SignalEvent,
+  DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, MemorySessionIndex, OidcError, POLICIES_CHANGED_EVENT, RelyingParty, SignalsReceiver, StaticCacheKeyProvider, subjectOf, trackedFromLogin,
+  type OidcLogin, type SignalEvent,
 } from '../src/index.ts';
 import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
 import { SharedMapStore } from './shared-store.ts';
@@ -381,7 +381,7 @@ describe('Shared Signals events remove cached tokens through the store', { concu
   const people = [
     session('L-a1', 'alice', 'IDP-A1'), session('L-a2', 'alice', 'IDP-A2'),
     session('L-b1', 'bob', 'IDP-B1'), session('L-c1', 'carol', 'IDP-C1'),
-  ];
+  ].map((one) => ({ ...one, emailVerified: true }));
   const userOf = (person: string) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${person}` });
   const optInIdentifierChanged = {
     eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
@@ -1487,9 +1487,44 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     });
   });
 
+  describe('an email is matched only when verified', () => {
+    const loginFor = (person: string, emailVerified: unknown): OidcLogin => ({
+      subject: `urn:uuid:${person}`, issuer: provider.url, email: `${person}@example.com`,
+      claims: { sub: `urn:uuid:${person}`, email: `${person}@example.com`, ...(emailVerified !== undefined ? { email_verified: emailVerified } : {}) },
+      accessToken: 'at', idToken: 'id', tokenType: 'Bearer',
+    } as OidcLogin);
+    const run = async (person: string, emailVerified: unknown, subId: object) => {
+      const ended: string[][] = [];
+      const receiver = receiverFor(undefined, (ids) => { ended.push([...ids]); });
+      await receiver.start();
+      receiver.stop();
+      await receiver.pollOnce(); // the poll start() began
+      await receiver.track(trackedFromLogin(`L-${person}`, loginFor(person, emailVerified)));
+      deliver(stub, EVENT.accountDisabled, subId);
+      await receiver.pollOnce();
+      return ended;
+    };
+    const byEmail = (person: string) => ({ format: 'email', email: `${person}@example.com` });
+
+    for (const [label, value] of [['missing', undefined], ['false', false], ['the string "true"', 'true']] as const) {
+      it(`a session whose email_verified is ${label} is not ended by an event naming only its email`, async () => {
+        const person = `lu-${label.replace(/\W/g, '')}`;
+        assert.deepEqual(await run(person, value, byEmail(person)), []);
+      });
+    }
+
+    it('the same unverified session is ended by an event naming its sub', async () => {
+      assert.deepEqual(await run('mo', false, userOf('mo')), [['L-mo']]);
+    });
+
+    it('a session whose email_verified is true is ended by an event naming its email', async () => {
+      assert.deepEqual(await run('ned', true, byEmail('ned')), [['L-ned']]);
+    });
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
-    index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });
+    index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', emailVerified: true, idpSession: 'IDP-SECRET' });
     assert.deepEqual(index.byPerson('urn:uuid:secret-person'), ['L-secret']);
     assert.deepEqual(index.byEmail('secret@example.com'), ['L-secret']);
     assert.deepEqual(index.byIdpSession('IDP-SECRET'), ['L-secret']);
