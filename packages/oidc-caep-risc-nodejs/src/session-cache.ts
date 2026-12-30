@@ -89,6 +89,8 @@ function plainTokens(entry: PlainStoredSession): CachedSession {
 export class SessionCache {
   readonly #store: TokenStore<StoredSession>;
   readonly #keys: CacheKeyProvider | undefined;
+  /** The last index key the provider gave, for finding a slot while it fails (never for opening an entry). */
+  #lastIndexKey: CacheKeyMaterial | undefined;
   readonly #namespace: string;
   readonly #idle: number;
   readonly #absolute: number;
@@ -112,7 +114,30 @@ export class SessionCache {
   /** The slot a session's entry lives in. */
   async slot(session: string): Promise<string> {
     const keys = this.#keys;
-    return hashedSlot(session, keys ? await fromProvider('indexKey', () => keys.indexKey()) : undefined);
+    if (!keys) return hashedSlot(session, undefined);
+    const key = await fromProvider('indexKey', () => keys.indexKey());
+    this.#lastIndexKey = key;
+    return hashedSlot(session, key);
+  }
+
+  /**
+   * The slot, for a caller that must find an entry while the key provider fails: with the last index
+   * key the provider gave this cache when it does not answer now. An index key that changes orphans
+   * every slot, so the last one is the one the entries are under.
+   */
+  async #slotEvenIfProviderFails(session: string): Promise<string> {
+    const keys = this.#keys;
+    if (!keys) return hashedSlot(session, undefined);
+    try {
+      const key = await keys.indexKey();
+      this.#lastIndexKey = key;
+      return hashedSlot(session, key);
+    } catch (err) {
+      if (this.#lastIndexKey === undefined) {
+        throw new OidcError('cache_key_unavailable', 'the cache key provider failed (indexKey); the session is kept', { cause: err });
+      }
+      return hashedSlot(session, this.#lastIndexKey);
+    }
   }
 
   /**
@@ -168,7 +193,7 @@ export class SessionCache {
 
   /** The sign-in marker of the slot's entry, read without decrypting; undefined when there is none. */
   async markerOf(session: string): Promise<string | undefined> {
-    const raw = await this.#store.get(await this.slot(session));
+    const raw = await this.#store.get(await this.#slotEvenIfProviderFails(session));
     return raw ? signInMarker(versionOf(raw)) : undefined;
   }
 
@@ -178,7 +203,7 @@ export class SessionCache {
    * false when a newer sign-in holds the slot (kept).
    */
   async removeIfMarker(session: string, marker: string): Promise<boolean> {
-    const slot = await this.slot(session);
+    const slot = await this.#slotEvenIfProviderFails(session);
     for (let attempt = 0; attempt < 5; attempt++) {
       const raw = await this.#store.get(slot);
       if (!raw) return true;

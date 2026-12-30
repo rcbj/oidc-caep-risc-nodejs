@@ -184,7 +184,18 @@ class RetryLater extends Error {}
  * entry's sign-in marker then. Past the window, the retry deletes those (and only while their marker
  * is the same); a newer sign-in, or an entry not captured, is kept.
  */
-type Captured = Map<string, string>;
+interface Captured {
+  /**
+   * Whether the person's sessions could be listed when the capture was taken. Until they could, the
+   * capture is missing: the retry keeps the SET pending, and the first listing that succeeds becomes
+   * the capture. Once listed, an unreadable entry not in `markers` is a newer sign-in, and is kept.
+   */
+  listed: boolean;
+  /** Local id to the sign-in marker its entry carried then. */
+  markers: Map<string, string>;
+}
+
+const newCapture = (): Captured => ({ listed: false, markers: new Map() });
 
 /** A verified SET's claims: what applying it needs. */
 type SetPayload = Record<string, unknown>;
@@ -578,7 +589,7 @@ export class SignalsReceiver {
       const failing = this.#failing.get(jti);
       const done = failing?.done ?? new Set<string>();
       // Filled by this attempt; kept only when this is the SET's first failure.
-      const capturing: Captured = new Map();
+      const capturing: Captured = failing && !failing.captured.listed ? failing.captured : newCapture();
       try {
         payload = await this.#verify(jti, token);
         await this.#apply(jti, payload, done, undefined, capturing);
@@ -727,6 +738,9 @@ export class SignalsReceiver {
    */
   async #apply(jti: string, payload: SetPayload, done: Set<string>, iat: number | undefined,
     captured: Captured, pastWindow = false): Promise<void> {
+    // Past the window with a capture, recorded entries are deleted by marker. Otherwise (inside the
+    // window, or past it while the capture is still missing) unreadable entries are recorded.
+    const recording = !pastWindow || !captured.listed;
     const events = payload.events as Record<string, Record<string, unknown>>;
     for (const [type, body] of Object.entries(events)) {
       if (done.has(type)) continue;
@@ -738,6 +752,7 @@ export class SignalsReceiver {
         // The index could not answer (a store or key error): not "no sessions". Try again later.
         throw new RetryLater(`the session index could not be read: ${(err as Error).message}`, { cause: err });
       }
+      if (recording) captured.listed = true;
       if (iat !== undefined && sessions.length) sessions = await this.#createdBy(sessions, iat);
       const ends = this.#options.endOn.includes(type) && sessions.length > 0;
       const removesTokens = sessions.length > 0 && (ends || this.#options.removeTokensOn.includes(type));
@@ -767,12 +782,12 @@ export class SignalsReceiver {
             // left for redelivery. Its sign-in marker is recorded at the first failure. Past the
             // window, the retry deletes it only if it was recorded then and still carries that
             // marker; a newer sign-in, or one not recorded, is kept.
-            const marker = captured.get(id);
-            if (!pastWindow) {
+            const marker = captured.markers.get(id);
+            if (recording) {
               if (marker === undefined) {
                 try {
                   const now = await this.#options.relyingParty?.sessionSignInMarker?.(id);
-                  if (now !== undefined) captured.set(id, now);
+                  if (now !== undefined) captured.markers.set(id, now);
                 } catch {
                   // Not recorded: the retry keeps this entry rather than guess.
                 }

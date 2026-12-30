@@ -15,7 +15,7 @@ import {
 import { config as providerConfig, startProvider, type Stub as ProviderStub } from './stub-provider.ts';
 import { SharedMapStore } from './shared-store.ts';
 import { hashedSlot } from '../src/index.ts';
-import type { StoredSession } from '../src/index.ts';
+import type { CacheKeyProvider, SessionIndex, StoredSession } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -1244,7 +1244,12 @@ describe('Shared Signals events remove cached tokens through the store', { concu
 
   describe('an entry this process cannot read, under a person an event names', () => {
     /** Two processes over one store: A holds k1 and k2 (writes under k2), B only k1. B receives. */
-    const twoProcesses = async (options: { onGet?: (slot: string, rows: Map<string, string>) => void } = {}) => {
+    const twoProcesses = async (options: {
+      onGet?: (slot: string, rows: Map<string, string>) => void;
+      readerKeys?: (k1: Buffer, indexKey: Buffer) => CacheKeyProvider;
+      sessionIndex?: SessionIndex;
+      retryListSize?: number;
+    } = {}) => {
       const rows = new Map<string, string>();
       const k1 = randomBytes(32);
       const k2 = randomBytes(32);
@@ -1257,9 +1262,10 @@ describe('Shared Signals events remove cached tokens through the store', { concu
         }
       }
       const a = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
-      const b = await RelyingParty.create(providerConfig(provider), { tokenStore: new Watched(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+      const b = await RelyingParty.create(providerConfig(provider), { tokenStore: new Watched(rows), cacheKeyProvider: options.readerKeys?.(k1, indexKey) ?? new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
       const clock = { now: Date.now() };
       const ended: string[][] = [];
+      const errors: string[] = [];
       const receiver = new SignalsReceiver({
         transmitter: stub.url,
         headers: () => ({ authorization: 'Bearer app-token' }),
@@ -1268,13 +1274,15 @@ describe('Shared Signals events remove cached tokens through the store', { concu
         onEndSessions: (ids) => { ended.push([...ids].sort()); },
         pollIntervalMs: 60_000,
         now: () => clock.now,
-        log: { info() {}, warn() {}, error() {} },
+        ...(options.sessionIndex ? { sessionIndex: options.sessionIndex } : {}),
+        ...(options.retryListSize ? { retryListSize: options.retryListSize } : {}),
+        log: { info() {}, warn() {}, error(line: string) { errors.push(line); } },
       });
       await receiver.start();
       receiver.stop();
       await receiver.pollOnce(); // the poll start() began
       const slotOf = (id: string) => hashedSlot(id, indexKey);
-      return { rows, a, b, clock, ended, receiver, slotOf };
+      return { rows, a, b, clock, ended, errors, receiver, slotOf };
     };
     const old = (s: ReturnType<typeof session>) => ({ ...s, createdAt: new Date(Date.now() - 60_000) });
     /** What another process's touch (a later count) and re-seal (another key) do to a row, seen from here. */
@@ -1337,6 +1345,107 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       await receiver.pollOnce();
       assert.equal(rows.get(slotOf(recorded.localId)), newer, 'the newer sign-in is kept');
       assert.ok(rows.has(slotOf(later.localId)), 'the entry not recorded is kept');
+    });
+
+    it('an entry whose key provider fails at the first failure is recorded, and deleted by marker past the window', async () => {
+      let down = false;
+      const failing = (k1: Buffer, indexKey: Buffer): CacheKeyProvider => {
+        const inner = new StaticCacheKeyProvider({ k1 }, 'k1', indexKey);
+        const check = () => {
+          if (down) throw new Error('the key service is unavailable');
+        };
+        return {
+          current: () => { check(); return inner.current(); },
+          byId: (kid: string) => { check(); return inner.byId(kid); },
+          indexKey: () => { check(); return inner.indexKey(); },
+        };
+      };
+      const { rows, b, clock, ended, receiver, slotOf } = await twoProcesses({ readerKeys: failing });
+      const gail = old(session('L-g7', 'gail', 'IDP-G7'));
+      await b.storeSession(gail.localId, cachedFor(gail, 'g7')); // readable here while the provider answers
+      await receiver.track(gail);
+      down = true;
+      deliver(stub, EVENT.accountDisabled, userOf('gail'));
+      await receiver.pollOnce(); // the first failure, with the provider down
+      assert.ok(rows.has(slotOf(gail.localId)), 'kept inside the window');
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // the retry, the provider still down
+      assert.ok(!rows.has(slotOf(gail.localId)), 'deleted by its marker');
+      assert.deepEqual(ended, [['L-g7']]);
+    });
+
+    it('past the window, once the list was read, an unreadable entry not recorded is kept and the item settles', async () => {
+      let reads = 0;
+      let watched = '';
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses({ onGet: (slot) => { if (slot === watched) reads += 1; } });
+      const hal = old(session('L-h7', 'hal', 'IDP-H7'));
+      const stuck = old(session('L-h8', 'hal', 'IDP-H8')); // keeps the SET failing inside the window
+      await a.storeSession(stuck.localId, cachedFor(stuck, 'h8'));
+      await receiver.track(stuck);
+      deliver(stub, EVENT.accountDisabled, userOf('hal'));
+      await receiver.pollOnce(); // the first failure: the list is read, L-h8 recorded
+      await a.storeSession(hal.localId, cachedFor(hal, 'h7')); // an unreadable entry the capture does not hold
+      await receiver.track(hal);
+      watched = slotOf(hal.localId);
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // the retry: L-h8 deleted by marker, L-h7 kept
+      assert.ok(rows.has(slotOf(hal.localId)), 'kept');
+      assert.ok(!rows.has(slotOf(stuck.localId)));
+      const before = reads;
+      await receiver.pollOnce();
+      assert.equal(reads, before, 'settled: not tried again');
+    });
+
+    it('past the window, a capture missing because the list could not be read is taken from the first listing that succeeds', async () => {
+      let listDown = false;
+      class Flaky extends MemorySessionIndex {
+        override byPerson(person: string): string[] {
+          if (listDown) throw new Error('the index is unavailable');
+          return super.byPerson(person);
+        }
+      }
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses({ sessionIndex: new Flaky() });
+      const ivy = old(session('L-i7', 'ivy', 'IDP-I7'));
+      await a.storeSession(ivy.localId, cachedFor(ivy, 'i7'));
+      await receiver.track(ivy);
+      listDown = true;
+      const jti = deliver(stub, EVENT.accountDisabled, userOf('ivy'));
+      await receiver.pollOnce(); // the first failure: nothing listed, the capture is missing
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // retried, the list still unreadable
+      assert.ok(jti in stub.errs);
+      assert.ok(rows.has(slotOf(ivy.localId)), 'pending: nothing deleted without a capture');
+      listDown = false;
+      await receiver.pollOnce(); // the first listing that succeeds: the capture, still pending
+      assert.ok(rows.has(slotOf(ivy.localId)), 'recorded, not yet deleted');
+      const later = old(session('L-i8', 'ivy', 'IDP-I8')); // after that listing
+      await a.storeSession(later.localId, cachedFor(later, 'i8'));
+      await receiver.track(later);
+      await receiver.pollOnce(); // the next retry past the window
+      assert.ok(!rows.has(slotOf(ivy.localId)), 'the recorded entry is deleted by its marker');
+      assert.ok(rows.has(slotOf(later.localId)), 'the one after the listing is kept');
+    });
+
+    it('a retry item pushed out by the retry list bound is dropped and logged once', async () => {
+      const { a, clock, errors, receiver } = await twoProcesses({ retryListSize: 1 });
+      const jo = old(session('L-j7', 'jo', 'IDP-J7'));
+      const kit = old(session('L-k7', 'kit', 'IDP-K7'));
+      for (const one of [jo, kit]) {
+        await a.storeSession(one.localId, cachedFor(one, one.localId));
+        await receiver.track(one);
+      }
+      deliver(stub, EVENT.accountDisabled, userOf('jo'));
+      deliver(stub, EVENT.accountDisabled, userOf('kit'));
+      await receiver.pollOnce();
+      clock.now += 900_000;
+      await receiver.pollOnce(); // both refused; the second listing pushes the first out
+      await receiver.pollOnce();
+      const dropped = errors.filter((line) => /retry list is full/.test(line));
+      assert.equal(dropped.length, 1, 'one line');
+      assert.ok(!/L-|jo|kit|IDP-/.test(dropped[0]!), 'a fixed text');
     });
 
     it('past the window a row that changes between the read and the delete is not deleted blindly', async () => {
