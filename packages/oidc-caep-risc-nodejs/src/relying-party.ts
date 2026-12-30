@@ -5,6 +5,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { applyClientAuth, loadPrivateKey, type SigningKey } from './client-auth.ts';
+import { clientIdMetadataDocument as buildClientIdMetadataDocument, clientIdUrlProblem, dynamicRegistrationMetadata } from './client-metadata.ts';
 import { checkRedirectUri, finishConfig, readConfigFile, type RelyingPartyConfig, type ResolvedConfig } from './config.ts';
 import { discoverProvider, type ProviderMetadata } from './discovery.ts';
 import { DpopSigner, asksForNonce } from './dpop.ts';
@@ -370,6 +371,70 @@ export class RelyingParty {
    */
   get encryptionJwks(): { keys: EncJwk[] } {
     return { keys: this.#encryptionKeys.map(publicEncryptionJwk) };
+  }
+
+  /**
+   * Client metadata for an RFC 7591 registration request: the redirect URI, the post-logout redirect
+   * when one is configured, `token_endpoint_auth_method`, and `scope`. `fields` are added and override
+   * those. `authorization_grant_profiles_supported` is included only when this configuration or
+   * `fields` sets the list. The client secret is not copied.
+   */
+  registrationMetadata(fields: Record<string, unknown> = {}): Record<string, unknown> {
+    return dynamicRegistrationMetadata(this.#clientMetadataFields(fields), {
+      authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
+    });
+  }
+
+  /**
+   * A Client ID Metadata Document for this client (draft-ietf-oauth-client-id-metadata-document-03):
+   * `client_id`, the redirect URI, the post-logout redirect when one is configured,
+   * `token_endpoint_auth_method` and `token_endpoint_auth_methods_supported` (§5 recommends the list),
+   * and `scope`, with `fields` added. The document cannot carry a shared
+   * secret, and an absent method would mean `none` (§4.1, §5), so a relying party configured with
+   * `client_secret_basic` or `client_secret_post` is refused rather than published as a public client;
+   * only `private_key_jwt` produces a document. The configured client identifier must be the https URL
+   * the document is published at (§3, §4). `fields` may repeat `client_id`,
+   * `token_endpoint_auth_method` and `token_endpoint_auth_methods_supported` but not change them.
+   */
+  clientIdMetadataDocument(fields: Record<string, unknown> = {}): Record<string, unknown> {
+    const auth = this.config.tokenEndpointAuthMethod;
+    if (auth !== 'private_key_jwt') {
+      throw new OidcError('config',
+        `a Client ID Metadata Document cannot describe a client that authenticates with ${auth}; use private_key_jwt`);
+    }
+    const clientId = this.config.clientId;
+    const problem = clientIdUrlProblem(clientId);
+    if (problem) throw new OidcError('config', `a Client ID Metadata Document's client_id ${problem}: clientId must be the document's URL`);
+    if (Object.hasOwn(fields, 'client_id') && fields.client_id !== clientId) {
+      throw new OidcError('config', 'client_id in a Client ID Metadata Document must be the configured clientId');
+    }
+    if (Object.hasOwn(fields, 'token_endpoint_auth_method') && fields.token_endpoint_auth_method !== auth) {
+      throw new OidcError('config', `token_endpoint_auth_method in this Client ID Metadata Document must be ${auth}`);
+    }
+    if (Object.hasOwn(fields, 'token_endpoint_auth_methods_supported')) {
+      const listed = fields.token_endpoint_auth_methods_supported;
+      if (!Array.isArray(listed) || listed.length !== 1 || listed[0] !== auth) {
+        throw new OidcError('config', `token_endpoint_auth_methods_supported in this Client ID Metadata Document must be [${auth}]`);
+      }
+    }
+    return buildClientIdMetadataDocument({
+      client_id: clientId,
+      ...this.#clientMetadataFields(fields),
+      token_endpoint_auth_method: auth,
+      token_endpoint_auth_methods_supported: [auth],
+    }, {
+      authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
+    });
+  }
+
+  #clientMetadataFields(fields: Record<string, unknown>): Record<string, unknown> {
+    return {
+      redirect_uris: [this.config.redirectUri],
+      ...(this.config.postLogoutRedirectUri ? { post_logout_redirect_uris: [this.config.postLogoutRedirectUri] } : {}),
+      token_endpoint_auth_method: this.config.tokenEndpointAuthMethod,
+      scope: this.config.scopes,
+      ...fields,
+    };
   }
 
   /** The DPoP key's JWK thumbprint (the `dpop_jkt` sent), or `undefined` when DPoP is not in use. */

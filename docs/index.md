@@ -69,6 +69,8 @@ The configuration is the same shape oidc-caep-client uses, plus the secret:
 }
 ```
 
+`authorizationGrantProfilesSupported` is an optional list of authorization grant profile identifiers (draft-ietf-oauth-identity-assertion-authz-grant). Set it only for profiles the application implements. When it is unset, dynamic registration metadata and a Client ID Metadata Document omit `authorization_grant_profiles_supported`. The library does not add `urn:ietf:params:oauth:grant-profile:id-jag` on its own.
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
