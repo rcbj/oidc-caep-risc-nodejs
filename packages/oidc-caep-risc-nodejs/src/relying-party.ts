@@ -198,6 +198,11 @@ export class RelyingParty {
   readonly config: ResolvedConfig;
   /** The provider's metadata, loaded by {@link RelyingParty.create}. */
   readonly metadata: ProviderMetadata;
+
+  /** The token cache's absolute lifetime in milliseconds (`absoluteLifetime`); 0 when it is off. */
+  get absoluteLifetime(): number {
+    return this.#cache.absoluteLifetime;
+  }
   readonly #key: SigningKey | undefined;
   readonly #dpop: DpopSigner | undefined;
   /** This client's private encryption keys, for JWE ID Tokens and UserInfo. */
@@ -559,6 +564,29 @@ export class RelyingParty {
       if (await this.#cache.replace(session, found.read, null)) return true;
     }
     throw new OidcError('config', 'the cached session kept changing while it was being removed; try again later');
+  }
+
+  /**
+   * The sign-in marker of a session's cached entry, read without decrypting (see
+   * {@link removeUnreadableSession}); undefined when nothing is cached. For the Shared Signals receiver.
+   */
+  async sessionSignInMarker(session: string): Promise<string | undefined> {
+    return this.#cache.markerOf(session);
+  }
+
+  /**
+   * Removes a session's cached entry that this process cannot read, only while it carries the
+   * sign-in marker read earlier, by compare-and-set; a newer sign-in under the same id is kept.
+   * Answers true when it is gone. For the Shared Signals receiver's retries past its window.
+   */
+  async removeUnreadableSession(session: string, marker: string): Promise<boolean> {
+    const flight = this.#renewing.get(session);
+    const removed = await this.#cache.removeIfMarker(session, marker);
+    if (removed && flight) {
+      flight.cancelled = true;
+      this.#renewing.delete(session);
+    }
+    return removed;
   }
 
   /** Forgets a session's tokens: at sign-out, or when a CAEP or RISC event ends the session. */

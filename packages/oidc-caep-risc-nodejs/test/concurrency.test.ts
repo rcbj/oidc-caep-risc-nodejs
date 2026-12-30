@@ -159,7 +159,7 @@ describe('concurrency: the memory stores', () => {
     const index = new MemorySessionIndex();
     const results = await together(300, async (i) => {
       await null;
-      index.add({ localId: `L${i}`, person: `p${i % 10}`, email: `P${i % 10}@x.test`, idpSession: `S${i}` });
+      index.add({ localId: `L${i}`, person: `p${i % 10}`, email: `P${i % 10}@x.test`, emailVerified: true, idpSession: `S${i}` });
       await null;
       const listed = index.list();
       assert.ok(listed.every((s) => s && typeof s.localId === 'string'));

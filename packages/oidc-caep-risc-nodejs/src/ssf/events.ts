@@ -106,14 +106,16 @@ export function subjectOf(subId: unknown, issuer: string): SubjectRef {
   if (format === 'complex' || (!format && (id.user || id.session))) {
     const user = simple(id.user as Record<string, unknown>, issuer);
     const session = simple(id.session as Record<string, unknown>, issuer);
-    if (user.sub) out.person = user.sub;
+    // A bare opaque subject is the subject identifier.
+    if (user.sub ?? user.opaque) out.person = (user.sub ?? user.opaque)!;
     if (user.email) out.email = user.email;
     const sessionId = session.opaque ?? session.sub;
     if (sessionId) out.idpSession = sessionId;
     return out;
   }
   const one = simple(id, issuer);
-  if (one.sub) out.person = one.sub;
+  // A bare opaque subject is the subject identifier, never a session.
+  if (one.sub ?? one.opaque) out.person = (one.sub ?? one.opaque)!;
   if (one.email) out.email = one.email;
   return out;
 }
