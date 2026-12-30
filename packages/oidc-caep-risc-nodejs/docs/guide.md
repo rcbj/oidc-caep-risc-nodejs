@@ -23,6 +23,8 @@ The client is confidential. The browser only ever carries an authorization code.
 
 CAEP and RISC are on by default. `signals: false` turns them off for a provider that does not implement Shared Signals. The client then does not resolve an `ssf` block, does not contact a transmitter, and does not request `ssf.read` or `ssf.manage`. `openid` is still required. Sign-in is otherwise the same.
 
+`authorizationGrantProfilesSupported` lists authorization grant profiles this application implements (draft-ietf-oauth-identity-assertion-authz-grant). The same list is accepted as `authorization_grant_profiles_supported`. `registrationMetadata()` and `clientIdMetadataDocument()` copy it to that member. When the setting is absent, both leave the member out. The library does not add `urn:ietf:params:oauth:grant-profile:id-jag`. Advertising that profile requires the registration or the document to include `urn:ietf:params:oauth:grant-type:token-exchange` and `urn:ietf:params:oauth:grant-type:jwt-bearer` in `grant_types`.
+
 The defaults hold the client to a strict profile, and each can be named in the file:
 
 | Setting | Default | |
@@ -36,6 +38,7 @@ The defaults hold the client to a strict profile, and each can be named in the f
 | `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, each also advertised by the provider. `none` never; HMAC only when named. `idTokenSignedResponseAlg` pins one. Any of `ASYMMETRIC_JWS_ALGS`, or `HS256`/`HS384`/`HS512`: [Signature algorithms](../../../docs/algorithms.md#signature-algorithms). |
 | `requireIdTokenTypAndAtHash` | `true` | `typ` (`JWT` or `application/jwt`) and `at_hash` are required. `false` checks them only when present. |
 | `acrValues` | — | `acr_values` on every request; the ID token's `acr` must be one of them. |
+| `authorizationGrantProfilesSupported` | — | Grant profiles this client implements. Omitted from registration metadata and a Client ID Metadata Document when unset. |
 | `clockToleranceSec` | `30` | Clock skew allowed; an `iat` further in the future is refused. |
 | `maxIdTokenAgeSec` | `600` | The oldest ID token `iat` accepted. |
 
