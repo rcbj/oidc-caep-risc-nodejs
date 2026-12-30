@@ -123,6 +123,25 @@ export function dynamicRegistrationMetadata(
 }
 
 /**
+ * Whether the path of `rest` (a URL after its `scheme://`, with no fragment) has a `.` or `..` segment.
+ * The URL parser removes them, so the raw text is read. It also reads a backslash as `/` and `%2e` as `.`, so
+ * those are matched too. No regular expression: the input is the caller's.
+ */
+function hasDotSegment(rest: string): boolean {
+  const query = rest.indexOf('?');
+  const beforeQuery = query < 0 ? rest : rest.slice(0, query);
+  const slash = beforeQuery.indexOf('/');
+  const backslash = beforeQuery.indexOf('\\');
+  const starts = [slash, backslash].filter((index) => index >= 0);
+  if (starts.length === 0) return false;
+  const path = beforeQuery.slice(Math.min(...starts)).replaceAll('\\', '/');
+  return path.split('/').some((segment) => {
+    const plain = segment.toLowerCase().replaceAll('%2e', '.');
+    return plain === '.' || plain === '..';
+  });
+}
+
+/**
  * Why `value` cannot be a Client ID Metadata Document URL, or `undefined` when it can. The document's
  * `client_id` is the URL it is published at (draft-ietf-oauth-client-id-metadata-document-03 §3, §4):
  * an `https` URL with no fragment, no username or password, and no `.` or `..` path segment.
@@ -138,8 +157,7 @@ export function clientIdUrlProblem(value: unknown): string | undefined {
   if (url.protocol !== 'https:') return 'is not an https URL';
   if (value.includes('#')) return 'has a fragment';
   if (url.username !== '' || url.password !== '') return 'has a username or password';
-  const path = value.slice(url.protocol.length + 2).replace(/^[^/?]*/, '').replace(/\?.*$/, '');
-  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return 'has a dot path segment';
+  if (hasDotSegment(value.slice(url.protocol.length + 2))) return 'has a dot path segment';
   return undefined;
 }
 

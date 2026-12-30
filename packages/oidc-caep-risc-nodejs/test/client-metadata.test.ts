@@ -175,6 +175,14 @@ describe('registration metadata and a Client ID Metadata Document', () => {
       rejectsConfig(/username or password/));
     assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/a/../client.json' }),
       rejectsConfig(/dot path segment/));
+    for (const dotted of ['https://app.example/a/%2E%2e/client.json', 'https://app.example/a\\..\\client.json',
+      'https://app.example/./client.json']) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: dotted }), rejectsConfig(/dot path segment/));
+    }
+    const longQuery = `https://app.example/client.json${'?'.repeat(100000)}`;
+    assert.equal(clientIdMetadataDocument({ ...DOC, client_id: longQuery }).client_id, longQuery);
+    assert.equal(clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/client.json?a=..' }).client_id,
+      'https://app.example/client.json?a=..');
     assert.equal(clientIdMetadataDocument(DOC).client_id, DOCUMENT_URL);
   });
 });
