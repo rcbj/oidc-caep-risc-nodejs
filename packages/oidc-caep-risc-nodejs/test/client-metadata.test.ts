@@ -13,6 +13,8 @@ const PROFILE = 'urn:ietf:params:oauth:grant-profile:id-jag';
 const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const JWT_BEARER = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
 const GRANTS = ['authorization_code', TOKEN_EXCHANGE, JWT_BEARER];
+const DOCUMENT_URL = 'https://app.example/client.json';
+const DOC = { client_id: DOCUMENT_URL, token_endpoint_auth_method: 'private_key_jwt' };
 
 const fileConfig = {
   client_id: 'app',
@@ -85,10 +87,7 @@ describe('registration metadata and a Client ID Metadata Document', () => {
   it('omits the member until the application sets it', () => {
     const registered = dynamicRegistrationMetadata({ redirect_uris: ['https://app.example/callback'] });
     assert.equal(Object.hasOwn(registered, 'authorization_grant_profiles_supported'), false);
-    const document = clientIdMetadataDocument({
-      client_id: 'https://app.example/client.json',
-      redirect_uris: ['https://app.example/callback'],
-    });
+    const document = clientIdMetadataDocument({ ...DOC, redirect_uris: ['https://app.example/callback'] });
     assert.equal(Object.hasOwn(document, 'authorization_grant_profiles_supported'), false);
   });
 
@@ -98,7 +97,7 @@ describe('registration metadata and a Client ID Metadata Document', () => {
       grant_types: GRANTS,
       authorizationGrantProfilesSupported: [PROFILE],
     };
-    for (const doc of [dynamicRegistrationMetadata(fields), clientIdMetadataDocument(fields)]) {
+    for (const doc of [dynamicRegistrationMetadata(fields), clientIdMetadataDocument({ ...DOC, ...fields })]) {
       assert.deepEqual(doc.authorization_grant_profiles_supported, [PROFILE]);
       assert.equal(Object.hasOwn(doc, 'authorizationGrantProfilesSupported'), false);
     }
@@ -106,6 +105,7 @@ describe('registration metadata and a Client ID Metadata Document', () => {
       authorization_grant_profiles_supported: [PROFILE],
     }), rejectsConfig(/token-exchange/));
     assert.throws(() => clientIdMetadataDocument({
+      ...DOC,
       authorization_grant_profiles_supported: [PROFILE],
       grant_types: [TOKEN_EXCHANGE],
     }), rejectsConfig(/jwt-bearer/));
@@ -129,14 +129,53 @@ describe('registration metadata and a Client ID Metadata Document', () => {
     });
     assert.equal(registered.token_endpoint_auth_method, 'client_secret_basic');
     assert.equal(registered.client_secret, 'secret');
-    assert.throws(() => clientIdMetadataDocument({ client_secret: 'secret' }), rejectsConfig(/client secret/));
-    assert.throws(() => clientIdMetadataDocument({ token_endpoint_auth_method: 'client_secret_basic' }),
-      rejectsConfig(/client_secret_basic/));
-    assert.throws(() => clientIdMetadataDocument({ client_secret_expires_at: 0 }), rejectsConfig(/client secret/));
-    const signed = clientIdMetadataDocument({ token_endpoint_auth_method: 'private_key_jwt' });
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_secret: 'secret' }), rejectsConfig(/client secret/));
+    for (const method of ['client_secret_basic', 'client_secret_post', 'client_secret_jwt']) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: method }),
+        rejectsConfig(new RegExp(`token_endpoint_auth_method ${method}`)));
+    }
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_secret_expires_at: 0 }), rejectsConfig(/client secret/));
+    const signed = clientIdMetadataDocument(DOC);
     assert.equal(signed.token_endpoint_auth_method, 'private_key_jwt');
-    const pub = clientIdMetadataDocument({ token_endpoint_auth_method: 'none' });
+    const pub = clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: 'none' });
     assert.equal(pub.token_endpoint_auth_method, 'none');
+  });
+
+  it('requires token_endpoint_auth_method on a document, because an absent method means none', () => {
+    assert.throws(() => clientIdMetadataDocument({ client_id: DOCUMENT_URL }),
+      rejectsConfig(/must name token_endpoint_auth_method/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: 7 }),
+      rejectsConfig(/authentication method name/));
+  });
+
+  it('refuses a secret method in token_endpoint_auth_methods_supported', () => {
+    for (const method of ['client_secret_basic', 'client_secret_post', 'client_secret_jwt']) {
+      assert.throws(() => clientIdMetadataDocument({
+        ...DOC,
+        token_endpoint_auth_methods_supported: ['private_key_jwt', method],
+      }), rejectsConfig(new RegExp(`token_endpoint_auth_methods_supported ${method}`)));
+    }
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_methods_supported: [] }),
+      rejectsConfig(/non-empty list/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_methods_supported: 'private_key_jwt' }),
+      rejectsConfig(/non-empty list/));
+    const listed = clientIdMetadataDocument({ ...DOC, token_endpoint_auth_methods_supported: ['private_key_jwt', 'none'] });
+    assert.deepEqual(listed.token_endpoint_auth_methods_supported, ['private_key_jwt', 'none']);
+  });
+
+  it('requires client_id to be the https URL of the document', () => {
+    const { client_id: _omitted, ...noClientId } = DOC;
+    assert.throws(() => clientIdMetadataDocument(noClientId), rejectsConfig(/client_id is missing/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'app' }), rejectsConfig(/client_id is not a URL/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'http://app.example/client.json' }),
+      rejectsConfig(/not an https URL/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/client.json#x' }),
+      rejectsConfig(/fragment/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://me:pw@app.example/client.json' }),
+      rejectsConfig(/username or password/));
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/a/../client.json' }),
+      rejectsConfig(/dot path segment/));
+    assert.equal(clientIdMetadataDocument(DOC).client_id, DOCUMENT_URL);
   });
 });
 
@@ -144,6 +183,14 @@ describe('RelyingParty client metadata', () => {
   let stub: Stub;
   before(async () => { stub = await startProvider(); });
   after(async () => { await stub.close(); });
+
+  const signedConfig = (extra: Parameters<typeof config>[1] = {}) => config(stub, {
+    clientId: DOCUMENT_URL,
+    tokenEndpointAuthMethod: 'private_key_jwt',
+    clientSecret: undefined,
+    privateKeyPem: clientPem,
+    ...extra,
+  });
 
   it('omits the profile and the client secret, and keeps the configured authentication method', async () => {
     const rp = await RelyingParty.create(config(stub));
@@ -153,21 +200,26 @@ describe('RelyingParty client metadata', () => {
     assert.equal(Object.hasOwn(registered, 'client_id'), false);
     assert.deepEqual(registered.redirect_uris, ['http://127.0.0.1/callback']);
     assert.equal(registered.token_endpoint_auth_method, 'client_secret_basic');
-    const document = rp.clientIdMetadataDocument();
-    assert.equal(Object.hasOwn(document, 'authorization_grant_profiles_supported'), false);
-    assert.equal(Object.hasOwn(document, 'token_endpoint_auth_method'), false);
-    assert.equal(Object.hasOwn(document, 'client_secret'), false);
+  });
+
+  it('refuses a Client ID Metadata Document for a client that authenticates with a secret', async () => {
+    for (const method of ['client_secret_basic', 'client_secret_post'] as const) {
+      const rp = await RelyingParty.create(config(stub, { clientId: DOCUMENT_URL, tokenEndpointAuthMethod: method }));
+      assert.throws(() => rp.clientIdMetadataDocument(), rejectsConfig(new RegExp(`authenticates with ${method}`)));
+      assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_method: 'private_key_jwt' }),
+        rejectsConfig(new RegExp(`authenticates with ${method}`)));
+    }
   });
 
   it('advertises a configured ID-JAG profile when the grants are supplied', async () => {
-    const rp = await RelyingParty.create(config(stub, { authorizationGrantProfilesSupported: [PROFILE] }));
+    const rp = await RelyingParty.create(signedConfig({ authorizationGrantProfilesSupported: [PROFILE] }));
     assert.deepEqual(rp.config.authorizationGrantProfilesSupported, [PROFILE]);
     assert.throws(() => rp.registrationMetadata(), rejectsConfig(/token-exchange/));
     const registered = rp.registrationMetadata({ grant_types: GRANTS });
     assert.deepEqual(registered.authorization_grant_profiles_supported, [PROFILE]);
     const document = rp.clientIdMetadataDocument({ grant_types: GRANTS });
     assert.deepEqual(document.authorization_grant_profiles_supported, [PROFILE]);
-    assert.equal(Object.hasOwn(document, 'token_endpoint_auth_method'), false);
+    assert.equal(document.token_endpoint_auth_method, 'private_key_jwt');
   });
 
   it('lets fields replace the configured list, including by leaving it unset', async () => {
@@ -179,18 +231,27 @@ describe('RelyingParty client metadata', () => {
   });
 
   it('includes an https client_id and private_key_jwt on the document', async () => {
-    const rp = await RelyingParty.create(config(stub, {
-      clientId: 'https://app.example/client.json',
-      tokenEndpointAuthMethod: 'private_key_jwt',
-      clientSecret: undefined,
-      privateKeyPem: clientPem,
-    }));
+    const rp = await RelyingParty.create(signedConfig());
     const document = rp.clientIdMetadataDocument();
-    assert.equal(document.client_id, 'https://app.example/client.json');
+    assert.equal(document.client_id, DOCUMENT_URL);
     assert.equal(document.token_endpoint_auth_method, 'private_key_jwt');
     assert.equal(Object.hasOwn(document, 'client_secret'), false);
     const registered = rp.registrationMetadata();
     assert.equal(Object.hasOwn(registered, 'client_id'), false);
     assert.equal(registered.token_endpoint_auth_method, 'private_key_jwt');
+  });
+
+  it('refuses a document when clientId is not an https URL, and fields that change client_id or the method', async () => {
+    const plain = await RelyingParty.create(signedConfig({ clientId: 'app' }));
+    assert.throws(() => plain.clientIdMetadataDocument(), rejectsConfig(/client_id is not a URL/));
+    const rp = await RelyingParty.create(signedConfig());
+    assert.throws(() => rp.clientIdMetadataDocument({ client_id: 'https://other.example/client.json' }),
+      rejectsConfig(/configured clientId/));
+    assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_method: 'none' }),
+      rejectsConfig(/must be private_key_jwt/));
+    assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_methods_supported: ['client_secret_basic'] }),
+      rejectsConfig(/token_endpoint_auth_methods_supported client_secret_basic/));
+    const same = rp.clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_method: 'private_key_jwt' });
+    assert.equal(same.client_id, DOCUMENT_URL);
   });
 });

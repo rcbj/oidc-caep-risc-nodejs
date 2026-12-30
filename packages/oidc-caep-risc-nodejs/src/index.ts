@@ -20,7 +20,7 @@ export type {
 export { DEFAULT_ID_TOKEN_SIGNING_ALGS, checkRedirectUri, finishConfig, parseEncryptionKeys, readConfigFile, resolveConfig } from './config.ts';
 export type { OidcConfigFile, RelyingPartyConfig, ResolvedConfig, TokenEndpointAuthMethod } from './config.ts';
 export {
-  ID_JAG_GRANT_PROFILE, clientIdMetadataDocument, dynamicRegistrationMetadata, normalizeGrantProfiles,
+  ID_JAG_GRANT_PROFILE, clientIdMetadataDocument, dynamicRegistrationMetadata,
 } from './client-metadata.ts';
 export type { ClientMetadataOptions } from './client-metadata.ts';
 export { DPOP_ALG, DPOP_SIGNING_ALGS, DpopSigner, athOf, htuOf } from './dpop.ts';

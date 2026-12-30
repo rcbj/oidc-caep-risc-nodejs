@@ -5,7 +5,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { applyClientAuth, loadPrivateKey, type SigningKey } from './client-auth.ts';
-import { clientIdMetadataDocument as buildClientIdMetadataDocument, dynamicRegistrationMetadata } from './client-metadata.ts';
+import { clientIdMetadataDocument as buildClientIdMetadataDocument, clientIdUrlProblem, dynamicRegistrationMetadata } from './client-metadata.ts';
 import { checkRedirectUri, finishConfig, readConfigFile, type RelyingPartyConfig, type ResolvedConfig } from './config.ts';
 import { discoverProvider, type ProviderMetadata } from './discovery.ts';
 import { DpopSigner, asksForNonce } from './dpop.ts';
@@ -380,31 +380,50 @@ export class RelyingParty {
    * `fields` sets the list. The client secret is not copied.
    */
   registrationMetadata(fields: Record<string, unknown> = {}): Record<string, unknown> {
-    return dynamicRegistrationMetadata(this.#clientMetadataFields(fields, true), {
+    return dynamicRegistrationMetadata(this.#clientMetadataFields(fields), {
       authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
     });
   }
 
   /**
-   * A Client ID Metadata Document for this client. The same members as {@link RelyingParty.registrationMetadata},
-   * except a secret `token_endpoint_auth_method` is left out (`private_key_jwt` is kept) and `client_id`
-   * is included only when it is an `https` URL. A secret in `fields` is refused.
+   * A Client ID Metadata Document for this client (draft-ietf-oauth-client-id-metadata-document-03):
+   * `client_id`, the redirect URI, the post-logout redirect when one is configured,
+   * `token_endpoint_auth_method`, and `scope`, with `fields` added. The document cannot carry a shared
+   * secret, and an absent method would mean `none` (§4.1, §5), so a relying party configured with
+   * `client_secret_basic` or `client_secret_post` is refused rather than published as a public client;
+   * only `private_key_jwt` produces a document. The configured client identifier must be the https URL
+   * the document is published at (§3, §4). `fields` may repeat `client_id` and
+   * `token_endpoint_auth_method` but not change them.
    */
   clientIdMetadataDocument(fields: Record<string, unknown> = {}): Record<string, unknown> {
-    return buildClientIdMetadataDocument(this.#clientMetadataFields(fields, false), {
+    const auth = this.config.tokenEndpointAuthMethod;
+    if (auth !== 'private_key_jwt') {
+      throw new OidcError('config',
+        `a Client ID Metadata Document cannot describe a client that authenticates with ${auth}; use private_key_jwt`);
+    }
+    const clientId = this.config.clientId;
+    const problem = clientIdUrlProblem(clientId);
+    if (problem) throw new OidcError('config', `a Client ID Metadata Document's client_id ${problem}: clientId must be the document's URL`);
+    if (Object.hasOwn(fields, 'client_id') && fields.client_id !== clientId) {
+      throw new OidcError('config', 'client_id in a Client ID Metadata Document must be the configured clientId');
+    }
+    if (Object.hasOwn(fields, 'token_endpoint_auth_method') && fields.token_endpoint_auth_method !== auth) {
+      throw new OidcError('config', `token_endpoint_auth_method in this Client ID Metadata Document must be ${auth}`);
+    }
+    return buildClientIdMetadataDocument({
+      client_id: clientId,
+      ...this.#clientMetadataFields(fields),
+      token_endpoint_auth_method: auth,
+    }, {
       authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
     });
   }
 
-  #clientMetadataFields(fields: Record<string, unknown>, registration: boolean): Record<string, unknown> {
-    const auth = this.config.tokenEndpointAuthMethod;
-    const includeAuth = registration || auth === 'private_key_jwt';
-    const httpsClientId = this.config.clientId.startsWith('https://');
+  #clientMetadataFields(fields: Record<string, unknown>): Record<string, unknown> {
     return {
-      ...(!registration && httpsClientId ? { client_id: this.config.clientId } : {}),
       redirect_uris: [this.config.redirectUri],
       ...(this.config.postLogoutRedirectUri ? { post_logout_redirect_uris: [this.config.postLogoutRedirectUri] } : {}),
-      ...(includeAuth ? { token_endpoint_auth_method: auth } : {}),
+      token_endpoint_auth_method: this.config.tokenEndpointAuthMethod,
       scope: this.config.scopes,
       ...fields,
     };

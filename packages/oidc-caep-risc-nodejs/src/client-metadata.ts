@@ -28,7 +28,11 @@ function metadataObject(fields: unknown): Record<string, unknown> {
   return fields as Record<string, unknown>;
 }
 
-/** A non-empty list of profile identifiers, trimmed, with duplicates removed. */
+/**
+ * A non-empty list of profile identifiers, trimmed, with duplicates removed. `name` is the setting
+ * named in the error. Internal: the configuration and the two builders call it; it is not exported
+ * from the package.
+ */
 export function normalizeGrantProfiles(value: unknown, name = 'authorizationGrantProfilesSupported'): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== 'string' || item.trim() === '')) {
     throw new OidcError('config', `${name} must be a non-empty list of profile identifiers`);
@@ -119,22 +123,64 @@ export function dynamicRegistrationMetadata(
 }
 
 /**
- * A Client ID Metadata Document: the same metadata, which the client publishes at its `client_id` URL.
- * A shared secret cannot be established this way, so `client_secret` and a secret
- * `token_endpoint_auth_method` are refused. The profiles list follows the same rule as
- * {@link dynamicRegistrationMetadata}.
+ * Why `value` cannot be a Client ID Metadata Document URL, or `undefined` when it can. The document's
+ * `client_id` is the URL it is published at (draft-ietf-oauth-client-id-metadata-document-03 §3, §4):
+ * an `https` URL with no fragment, no username or password, and no `.` or `..` path segment.
+ */
+export function clientIdUrlProblem(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return 'is missing';
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return 'is not a URL';
+  }
+  if (url.protocol !== 'https:') return 'is not an https URL';
+  if (value.includes('#')) return 'has a fragment';
+  if (url.username !== '' || url.password !== '') return 'has a username or password';
+  const path = value.slice(url.protocol.length + 2).replace(/^[^/?]*/, '').replace(/\?.*$/, '');
+  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return 'has a dot path segment';
+  return undefined;
+}
+
+function refuseSecretMethod(method: unknown, member: string): void {
+  if (typeof method !== 'string' || method === '') {
+    throw new OidcError('config', `${member} in a Client ID Metadata Document must be an authentication method name`);
+  }
+  if (SECRET_AUTH_METHODS.has(method)) {
+    throw new OidcError('config', `a Client ID Metadata Document must not use ${member} ${method}`);
+  }
+}
+
+/**
+ * A Client ID Metadata Document: the same metadata, which the client publishes at its `client_id` URL
+ * (draft-ietf-oauth-client-id-metadata-document-03). `client_id` is required and must be that https URL
+ * (§3, §4). `token_endpoint_auth_method` is required too, because an absent method means `none` (§4.1,
+ * §5) and a confidential client would be published as a public one. A shared secret cannot be
+ * established this way, so `client_secret`, `client_secret_expires_at` and a secret method, in
+ * `token_endpoint_auth_method` or in `token_endpoint_auth_methods_supported`, are refused. The profiles
+ * list follows the same rule as {@link dynamicRegistrationMetadata}.
  */
 export function clientIdMetadataDocument(
   fields: Record<string, unknown> = {},
   options: ClientMetadataOptions = {},
 ): Record<string, unknown> {
   const doc = applyProfiles(metadataObject(fields), options.authorizationGrantProfilesSupported);
+  const problem = clientIdUrlProblem(doc.client_id);
+  if (problem) throw new OidcError('config', `a Client ID Metadata Document's client_id ${problem}`);
   if (Object.hasOwn(doc, 'client_secret') || Object.hasOwn(doc, 'client_secret_expires_at')) {
     throw new OidcError('config', 'a Client ID Metadata Document must not include a client secret');
   }
-  const method = doc.token_endpoint_auth_method;
-  if (typeof method === 'string' && SECRET_AUTH_METHODS.has(method)) {
-    throw new OidcError('config', `a Client ID Metadata Document must not use token_endpoint_auth_method ${method}`);
+  if (!Object.hasOwn(doc, 'token_endpoint_auth_method')) {
+    throw new OidcError('config', 'a Client ID Metadata Document must name token_endpoint_auth_method, because an absent method means none');
+  }
+  refuseSecretMethod(doc.token_endpoint_auth_method, 'token_endpoint_auth_method');
+  if (Object.hasOwn(doc, 'token_endpoint_auth_methods_supported')) {
+    const methods = doc.token_endpoint_auth_methods_supported;
+    if (!Array.isArray(methods) || methods.length === 0) {
+      throw new OidcError('config', 'token_endpoint_auth_methods_supported in a Client ID Metadata Document must be a non-empty list');
+    }
+    for (const method of methods) refuseSecretMethod(method, 'token_endpoint_auth_methods_supported');
   }
   return doc;
 }
