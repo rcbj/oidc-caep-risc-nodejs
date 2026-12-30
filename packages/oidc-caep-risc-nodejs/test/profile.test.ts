@@ -162,6 +162,49 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
     });
   });
 
+  // An ML-DSA-87 access token and an ML-DSA-87 proof make about 18 KB of headers (rcbj/iya-sts#3238).
+  describe('1b. DPoP with ML-DSA-87', () => {
+    /** The length of a real access token iya-sts signs with ML-DSA-87. The stub's token is filler of that length. */
+    const TOKEN_LENGTH = 7000;
+
+    /** A relying party with an ML-DSA-87 DPoP key, signed in with an access token of that length. */
+    async function largeSignIn() {
+      stub.dpop = true;
+      stub.dpopAlgs = ['ML-DSA-87'];
+      stub.accessTokenLength = TOKEN_LENGTH;
+      const rp = await RelyingParty.create(config(stub, { dpop: 'always', dpopAlg: 'ML-DSA-87' }));
+      const { login } = await signIn(rp);
+      assert.equal(login.accessToken.length, TOKEN_LENGTH);
+      return { rp, login };
+    }
+
+    it('sends a UserInfo request with more than 16 KB of headers whole', async (t) => {
+      const { rp, login } = await largeSignIn();
+      const info = await rp.userinfo(login.accessToken, login.subject);
+      assert.equal(info.sub, 'user-1');
+      assert.equal(stub.userinfoRequests.length, 1);
+      const { authorization, dpop } = stub.userinfoRequests[0]!;
+      assert.equal(authorization, `DPoP ${login.accessToken}`);
+      // The stub verified this proof's signature, which covers all of it; ML-DSA-87 signatures are 4627 octets.
+      const proof = stub.proofs.at(-1);
+      assert.equal(proof?.where, 'userinfo');
+      assert.equal(proof?.ath, athOf(login.accessToken));
+      assert.equal(proof?.jkt, rp.dpopThumbprint);
+      assert.equal(decodeProtectedHeader(dpop).alg, 'ML-DSA-87');
+      assert.equal(Buffer.from(dpop.split('.')[2]!, 'base64url').length, 4627);
+      const size = authorization.length + dpop.length;
+      t.diagnostic(`Authorization and DPoP headers: ${size} characters`);
+      assert.ok(size > 16_384, `the two headers are only ${size} characters`);
+    });
+
+    it('reports the status when the server answers 431, after one request', async () => {
+      const { rp, login } = await largeSignIn();
+      stub.userinfoStatus = 431;
+      await assert.rejects(() => rp.userinfo(login.accessToken, login.subject), rejectsWith('protocol', /userinfo answered 431/));
+      assert.equal(stub.userinfoRequests.length, 1);
+    });
+  });
+
   describe('2. acr', () => {
     it('requires the ID token acr to be one of the requested values, from the setting or the request', async () => {
       const rp = await RelyingParty.create(config(stub, { acrValues: 'urn:acr:a urn:acr:b' }));
@@ -366,9 +409,11 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       const store = new MemoryTokenStore();
       const bare = await RelyingParty.create(config(stub), { tokenStore: store });
       const { login } = await signIn(bare, {}, { session: 'no-refresh' });
-      const cached = store.get('no-refresh')!;
-      const { refreshToken: _dropped, ...withoutRefresh } = cached;
-      store.set('no-refresh', withoutRefresh);
+      assert.equal(store.size, 1);
+      await bare.storeSession('no-refresh', {
+        subject: login.subject, issuer: login.issuer, idToken: login.idToken, claims: login.claims,
+        accessToken: login.accessToken, tokenType: login.tokenType, expiresAt: Date.now() + 1000,
+      });
       assert.ok(login.refreshToken);
       await assert.rejects(() => bare.accessToken('no-refresh'), rejectsWith('protocol', /no refresh token/));
       assert.equal(store.size, 0);
@@ -392,12 +437,19 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
           rows.delete(session);
         },
       };
-      const one = await RelyingParty.create(config(stub), { tokenStore: shared });
-      const two = await RelyingParty.create(config(stub), { tokenStore: shared });
+      const warnings: string[] = [];
+      const log = { warn: (line: string) => { warnings.push(line); } };
+      const one = await RelyingParty.create(config(stub), { tokenStore: shared, log });
+      const two = await RelyingParty.create(config(stub), { tokenStore: shared, log });
       const { login } = await signIn(one, {}, { session: 'shared-1' });
       assert.equal((await two.accessToken('shared-1')).accessToken, login.accessToken);
       await two.removeSession('shared-1');
-      assert.deepEqual(calls, ['set shared-1', 'get shared-1', 'delete shared-1']);
+      // The store is keyed by the SHA-256 of the session id, never the id itself.
+      const slot = createHash('sha256').update('shared-1').digest('base64url');
+      assert.deepEqual(calls, [`set ${slot}`, `get ${slot}`, `delete ${slot}`]);
+      // No cacheKeyProvider: plain entries as before, and one warning per relying party naming the option.
+      assert.equal(warnings.length, 2);
+      assert.match(warnings[0]!, /cacheKeyProvider/);
     });
   });
 

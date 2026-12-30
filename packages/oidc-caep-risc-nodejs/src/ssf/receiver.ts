@@ -17,7 +17,7 @@ import { trimTrailingSlashes, wellKnownUrls } from '../discovery.ts';
 import { OidcError } from '../errors.ts';
 import { send, type HttpAnswer, type TlsOptions } from '../http.ts';
 import { POLICIES_CHANGED_EVENT, wantsEvents } from '../pep-subject.ts';
-import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
+import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
 import { MemorySessionIndex, type SessionIndex, type TrackedSession } from './session-index.ts';
 
@@ -64,6 +64,18 @@ export interface SignalsReceiverOptions {
    */
   relyingParty?: {
     removeSession(session: string): unknown;
+    /** The token cache's absolute lifetime in milliseconds, 0 when off: part of a retry item's deadline. */
+    readonly absoluteLifetime?: number;
+    /**
+     * Removes the session's tokens only if they are `subject`'s (see
+     * {@link RelyingParty.removeSessionOf}). Used when present; a relying party without it gets
+     * {@link removeSession}.
+     */
+    removeSessionOf?(session: string, subject: string): Promise<boolean>;
+    /** See {@link RelyingParty.sessionSignInMarker}. */
+    sessionSignInMarker?(session: string): Promise<string | undefined>;
+    /** See {@link RelyingParty.removeUnreadableSession}. */
+    removeUnreadableSession?(session: string, marker: string): Promise<boolean>;
     pep?: {
       config(): { mode?: string; permitCacheMs?: number; application?: string };
       onPolicyEvent(payload: unknown): unknown;
@@ -83,6 +95,14 @@ export interface SignalsReceiverOptions {
   eventsRequested?: readonly string[];
   /** The event types that end the matching local sessions. */
   endOn?: readonly string[];
+  /**
+   * The event types that remove the matching sessions' cached tokens from `relyingParty`'s store,
+   * through the store, so every process that shares it sees the removal. Default
+   * {@link DEFAULT_TOKEN_REMOVING_EVENTS}: every ending event, and CAEP credential-change and
+   * token-claims-change. An ending event always removes them too. RISC identifier-changed is opt-in:
+   * add it here and to `eventsRequested`, which does not ask for it by default.
+   */
+  removeTokensOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
   /** The session index. The default is this process's memory. */
@@ -93,6 +113,31 @@ export interface SignalsReceiverOptions {
   pollIntervalMs?: number;
   /** At most this many SETs per poll. Default 50. */
   maxEvents?: number;
+  /**
+   * How long a SET whose token removal keeps failing (a store or key error) is left unacknowledged,
+   * for the transmitter to deliver again, in milliseconds from its first failure. After it, the SET
+   * is refused and its events go on this receiver's retry list instead. Default 900000 (15 minutes).
+   */
+  retryWindowMs?: number;
+  /** The most events (and evicted sessions) held for retry; the oldest is dropped, and logged, beyond it. Default 10000. */
+  retryListSize?: number;
+  /**
+   * The most SETs whose first failure is remembered while they wait inside retryWindowMs. One pushed
+   * out by newer failures is treated as past the window when it fails again: refused and retry-listed,
+   * never given a new window. Default 10000.
+   */
+  failureTrackSize?: number;
+  /** The default session index's size bound. Default 100000. */
+  sessionIndexSize?: number;
+  /**
+   * How long after a SET's `iat` a session may have been created and still be ended when the event is
+   * re-applied from the retry list, in milliseconds. Transmitter and client clocks can differ, and
+   * signing a re-sign-in out once more is the safer error than missing a revocation. Default 60000;
+   * `0` turns the tolerance off.
+   */
+  retryClockSkewMs?: number;
+  /** The clock, in milliseconds. Default Date.now. */
+  now?: () => number;
   /** Where the receiver logs. Default console. */
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
 }
@@ -121,12 +166,69 @@ interface StreamConfig {
   events_requested?: string[];
 }
 
+/** Whether a removal failed because the entry cannot be read here (a key this process lacks, a provider failure). */
+function unreadable(err: unknown): boolean {
+  return err instanceof OidcError && err.code === 'cache_key_unavailable';
+}
+
+/** How many applied SETs are remembered, to recognise a redelivery. */
+const APPLIED_JTIS = 10_000;
+
+/** At most this many retry-list items per pass, and at most this long. */
+const RETRY_BUDGET_ITEMS = 100;
+const RETRY_BUDGET_MS = 2_000;
+
+/** A SET that could not be applied now (a store or key error) and must come back: no ack, no setErrs. */
+class RetryLater extends Error {}
+
+/**
+ * Sessions whose cached entries this process could not read when a SET first failed, each with the
+ * entry's sign-in marker then. Past the window, the retry deletes those (and only while their marker
+ * is the same); a newer sign-in, or an entry not captured, is kept.
+ */
+interface Captured {
+  /**
+   * Whether the person's sessions could be listed when the capture was taken. Until they could, the
+   * capture is missing: the retry keeps the SET pending, and the first listing that succeeds becomes
+   * the capture. Once listed, an unreadable entry not in `markers` is a newer sign-in, and is kept.
+   */
+  listed: boolean;
+  /** Local id to the sign-in marker its entry carried then. */
+  markers: Map<string, string>;
+  /**
+   * Local ids of unreadable entries whose marker could not be read when they were listed (or that
+   * this relying party cannot read markers for): the item stays pending, and the marker is read again.
+   */
+  unrecorded: Set<string>;
+}
+
+const newCapture = (): Captured => ({ listed: false, markers: new Map(), unrecorded: new Set() });
+
+/** A retry item's lifetime beyond the window and the sessions' lifetime. */
+const RETRY_DEADLINE_SLACK_MS = 60_000;
+/** The sessions' lifetime a retry deadline counts when the token cache's absolute lifetime is off. */
+const RETRY_DEADLINE_NO_LIFETIME_MS = 30 * 24 * 60 * 60_000;
+
+/** A verified SET's claims: what applying it needs. */
+type SetPayload = Record<string, unknown>;
+
+/** Work the receiver applies again at the start of every poll until it succeeds. */
+type RetryItem =
+  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined; captured: Captured; deadline: number }
+  | { kind: 'evicted'; localId: string; deadline: number };
+
 export class SignalsReceiver {
   readonly #options: Omit<SignalsReceiverOptions, 'eventsRequested'> & {
     eventsRequested: string[];
     endOn: readonly string[];
+    removeTokensOn: readonly string[];
     pollIntervalMs: number;
     maxEvents: number;
+    retryWindowMs: number;
+    retryListSize: number;
+    failureTrackSize: number;
+    retryClockSkewMs: number;
+    now: () => number;
     log: Pick<Console, 'info' | 'warn' | 'error'>;
     transmitter: string;
   };
@@ -143,6 +245,19 @@ export class SignalsReceiver {
   readonly #handlers = new Map<string, Array<(event: SignalEvent) => void | Promise<void>>>();
   /** Sessions this receiver follows, so Remove Subject does not depend on the index listing them. */
   readonly #followed = new Map<string, TrackedSession>();
+  /** The jti of every SET applied lately (bounded, oldest first), so a redelivery is not applied twice. */
+  readonly #applied = new Map<string, true>();
+  /** SETs left unacknowledged: when each first failed, and which of its events were applied. Bounded. */
+  readonly #failing = new Map<string, { at: number; done: Set<string>; captured: Captured }>();
+  /**
+   * SETs pushed out of #failing by newer failures, with when they first failed: past the window
+   * already, whatever their next failure says. Bounded like #failing.
+   */
+  readonly #pastWindow = new Map<string, { at: number; captured: Captured }>();
+  /** Events and evicted sessions still to apply, oldest first. Bounded by retryListSize. */
+  #retry: RetryItem[] = [];
+  /** Whether the retry budget's running out has been logged since the list last drained within it. */
+  #budgetLogged = false;
   /** Subject documents the transmitter accepted. The application's opaque subject is not one of them. */
   readonly #added = new Set<string>();
   readonly #addSubjects: boolean;
@@ -163,14 +278,33 @@ export class SignalsReceiver {
     const { eventsRequested: _givenEvents, transmitter: _givenTransmitter, ...rest } = options;
     this.#options = {
       endOn: DEFAULT_ENDING_EVENTS,
+      removeTokensOn: DEFAULT_TOKEN_REMOVING_EVENTS,
       pollIntervalMs: 5000,
       maxEvents: 50,
+      retryWindowMs: 900_000,
+      retryListSize: 10_000,
+      failureTrackSize: 10_000,
+      retryClockSkewMs: 60_000,
+      now: Date.now,
       log: console,
       ...rest,
       eventsRequested,
       transmitter: trimTrailingSlashes(options.transmitter),
     };
-    this.#index = options.sessionIndex ?? new MemorySessionIndex();
+    // The default index drops a LIVE row only at its size bound, and then the session's tokens go
+    // too, so no cached session is left that a revocation could no longer find.
+    // A removal that fails goes on the retry list, and is tried again at every poll until it succeeds.
+    this.#index = options.sessionIndex ?? new MemorySessionIndex(options.sessionIndexSize ?? 100_000, {
+      onEvict: (localId) => {
+        void (async () => {
+          try {
+            await this.#options.relyingParty?.removeSession(localId);
+          } catch {
+            this.#enqueue({ kind: 'evicted', localId, deadline: this.#deadline(this.#options.now()) });
+          }
+        })();
+      },
+    });
     this.#addSubjects = options.addSubjects !== false && options.relyingParty?.config?.ssf?.addSubjects !== false;
     const pep = this.#pepWantingEvents();
     if (pep && !this.#options.eventsRequested.includes(POLICIES_CHANGED_EVENT)) {
@@ -195,9 +329,22 @@ export class SignalsReceiver {
     return this.#stream;
   }
 
-  /** Remembers a local session after a sign-in, and tells the transmitter about the person once. */
-  async track(session: TrackedSession): Promise<void> {
+  /**
+   * Remembers a local session after a sign-in, and tells the transmitter about the person once.
+   * Answers true when this call added the session, false when it was followed already.
+   */
+  async track(given: TrackedSession): Promise<boolean> {
+    const session: TrackedSession = given.createdAt ? given : { ...given, createdAt: new Date(this.#options.now()) };
     const previous = this.#followed.get(session.localId);
+    let known = !!previous;
+    if (!known) {
+      try {
+        known = !!(await this.#index.get?.(session.localId));
+      } catch {
+        // An index that cannot read the row back now: the session counts as not known (a new one).
+        known = false;
+      }
+    }
     this.#followed.set(session.localId, session);
     try {
       await this.#index.add(session);
@@ -214,14 +361,20 @@ export class SignalsReceiver {
     } catch (err) {
       this.#note(`ssf: Add Subject failed: ${(err as Error).message}`);
     }
+    return !known;
   }
 
-  /** Forgets a local session, after a sign-out, and its cached tokens when `relyingParty` is set. */
-  async untrack(localId: string): Promise<void> {
+  /**
+   * Forgets a local session, after a sign-out, and its cached tokens when `relyingParty` is set
+   * (unless `removeTokens` is false).
+   */
+  async untrack(localId: string, options: { removeTokens?: boolean } = {}): Promise<void> {
+    // The tokens go BEFORE the index row: if their removal fails, the row is still there, and an
+    // event (or the next untrack) can still find the session.
+    if (options.removeTokens !== false) await this.#options.relyingParty?.removeSession(localId);
     const gone = this.#followed.get(localId);
     this.#followed.delete(localId);
     await this.#index.remove(localId);
-    await this.#options.relyingParty?.removeSession(localId);
     if (!gone) return;
     try {
       await this.#reconcile(gone);
@@ -410,6 +563,7 @@ export class SignalsReceiver {
   }
 
   async #pollNow(): Promise<boolean> {
+    await this.#applyRetries();
     const url = this.#stream!.delivery!.endpoint_url!;
     const ack = this.#ack.splice(0);
     const setErrs = this.#errs;
@@ -437,10 +591,28 @@ export class SignalsReceiver {
     this.#reportPep(this.#pepStream);
     const body = (answer.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
+      // A SET redelivered after it was applied (its acknowledgement was lost) is acknowledged again,
+      // and not applied twice.
+      if (this.#applied.has(jti)) {
+        this.#ack.push(jti);
+        continue;
+      }
+      let payload: SetPayload | undefined;
+      const failing = this.#failing.get(jti);
+      const done = failing?.done ?? new Set<string>();
+      // Filled by this attempt; kept only when this is the SET's first failure.
+      const capturing: Captured = failing && !failing.captured.listed ? failing.captured : newCapture();
       try {
-        await this.#handle(jti, token);
+        payload = await this.#verify(jti, token);
+        await this.#apply(jti, payload, done, undefined, capturing);
+        this.#failing.delete(jti);
+        this.#remember(jti);
         this.#ack.push(jti);
       } catch (err) {
+        if (err instanceof RetryLater && payload) {
+          this.#failed(jti, payload, done, failing, capturing);
+          continue;
+        }
         const description = (err as Error).message;
         this.#options.log.warn(`ssf: SET ${jti} refused: ${description}`);
         this.#errs[jti] = { err: err instanceof OidcError && err.code === 'signature' ? 'invalid_key' : 'invalid_request', description };
@@ -449,13 +621,129 @@ export class SignalsReceiver {
     return !!body.moreAvailable;
   }
 
-  async #handle(jti: string, token: string): Promise<void> {
+  /**
+   * A SET whose removal failed. Within retryWindowMs of its first failure it is neither acknowledged
+   * nor refused, so the transmitter delivers it again (RFC 8936 drops a SET answered with an error).
+   * After that it is refused, and its events go on the retry list, applied again at every poll.
+   * Logged once, when it is refused, with a fixed text.
+   */
+  #failed(jti: string, payload: SetPayload, done: Set<string>,
+    failing: { at: number; done: Set<string>; captured: Captured } | undefined, capturing: Captured): void {
+    const now = this.#options.now();
+    const evicted = failing ? undefined : this.#pastWindow.get(jti);
+    if (evicted !== undefined) this.#pastWindow.delete(jti);
+    const evictedAt = evicted?.at;
+    const first = failing?.at ?? evictedAt ?? now;
+    // What could not be read is recorded at the first failure, and kept from then on.
+    const captured = failing?.captured ?? evicted?.captured ?? capturing;
+    // A SET forgotten from #failing is past the window: it does not get a new one. Nor does a SET
+    // issued longer ago than the window, whether or not this receiver saw it fail before.
+    const issuedLongAgo = typeof payload.iat === 'number' && now - payload.iat * 1000 > this.#options.retryWindowMs;
+    if (evictedAt === undefined && !issuedLongAgo && now - first < this.#options.retryWindowMs) {
+      if (!failing) {
+        this.#failing.set(jti, { at: first, done, captured });
+        while (this.#failing.size > this.#options.failureTrackSize) {
+          const [oldest, entry] = this.#failing.entries().next().value ?? [];
+          if (oldest === undefined || !entry) break;
+          this.#failing.delete(oldest);
+          this.#pastWindow.set(oldest, { at: entry.at, captured: entry.captured });
+          while (this.#pastWindow.size > this.#options.failureTrackSize) {
+            const gone = this.#pastWindow.keys().next().value;
+            if (gone === undefined) break;
+            this.#pastWindow.delete(gone);
+          }
+        }
+      }
+      return;
+    }
+    this.#failing.delete(jti);
+    this.#errs[jti] = { err: 'invalid_request', description: 'the event could not be applied; it is held for retry' };
+    this.#options.log.error('ssf: a SET could not be applied within the retry window; it was refused and its events are held for retry');
+    // The earlier of the SET's iat and its first failure, so a skewed or missing iat cannot widen
+    // what a late re-application ends.
+    const failedAt = Math.floor(first / 1000);
+    const iat = typeof payload.iat === 'number' ? Math.min(payload.iat, failedAt) : failedAt;
+    this.#enqueue({ kind: 'event', jti, payload, done, iat, captured, deadline: this.#deadline(first) });
+  }
+
+  /**
+   * When a retry item stops being tried: its first failure, plus the window, plus the longest a
+   * session it could be about can live (the token cache's absolute lifetime, or 30 days when that is
+   * off), plus a minute.
+   */
+  #deadline(firstFailure: number): number {
+    const lifetime = this.#options.relyingParty?.absoluteLifetime;
+    const sessions = typeof lifetime === 'number' && lifetime > 0 ? lifetime : RETRY_DEADLINE_NO_LIFETIME_MS;
+    return firstFailure + this.#options.retryWindowMs + sessions + RETRY_DEADLINE_SLACK_MS;
+  }
+
+  #enqueue(item: RetryItem): void {
+    this.#retry.push(item);
+    while (this.#retry.length > this.#options.retryListSize) {
+      this.#retry.shift();
+      this.#options.log.error('ssf: the retry list is full; its oldest item was dropped');
+    }
+  }
+
+  /**
+   * Applies the retry list again; an item leaves it when it succeeds. Run at the start of every poll,
+   * within a budget (RETRY_BUDGET_ITEMS items or RETRY_BUDGET_MS, whichever comes first): the items
+   * are taken from the front and one that fails goes to the back, so the next call starts after the
+   * ones this call tried. Running out of budget is logged once until the list drains within it.
+   */
+  async #applyRetries(): Promise<void> {
+    if (!this.#retry.length) return;
+    const started = this.#options.now();
+    // Items past their deadline go first, untried; one line for the pass that drops any.
+    const live = this.#retry.filter((item) => item.deadline >= started);
+    if (live.length < this.#retry.length) {
+      this.#options.log.error('ssf: retry items past their deadline were dropped');
+    }
+    const items = live;
+    this.#retry = [];
+    let tried = 0;
+    while (tried < items.length && tried < RETRY_BUDGET_ITEMS && this.#options.now() - started < RETRY_BUDGET_MS) {
+      const item = items[tried]!;
+      tried += 1;
+      try {
+        if (item.kind === 'evicted') await this.#options.relyingParty?.removeSession(item.localId);
+        else {
+          // Re-applied later: only sessions that existed when the event was issued are its sessions.
+          await this.#apply(item.jti, item.payload, item.done, item.iat, item.captured, true);
+          this.#remember(item.jti);
+        }
+      } catch {
+        this.#retry.push(item);
+      }
+    }
+    const untried = items.slice(tried);
+    if (untried.length) {
+      if (!this.#budgetLogged) {
+        this.#budgetLogged = true;
+        this.#options.log.warn('ssf: the retry list did not fit in one pass; the rest is tried at the next poll');
+      }
+    } else {
+      this.#budgetLogged = false;
+    }
+    // The untried first, then the ones tried and failed, then items added while this ran (an eviction).
+    const failedAgain = this.#retry;
+    this.#retry = [...untried, ...failedAgain];
+    let trimmed = 0;
+    while (this.#retry.length > this.#options.retryListSize) {
+      this.#retry.shift();
+      trimmed += 1;
+    }
+    if (trimmed) this.#options.log.error('ssf: the retry list is full; its oldest items were dropped');
+  }
+
+  /** Verifies a SET and answers its claims. */
+  async #verify(jti: string, token: string): Promise<SetPayload> {
     let verified;
     try {
-      verified = verifyCompactJws(token, await this.#jwks());
+      verified = await verifyCompactJws(token, await this.#jwks());
     } catch (err) {
       if (!(err instanceof OidcError) || !/publishes no|does not verify/.test(err.message)) throw err;
-      verified = verifyCompactJws(token, await this.#jwks(true));
+      verified = await verifyCompactJws(token, await this.#jwks(true));
     }
     const { header, payload } = verified;
     if (header.typ !== undefined && String(header.typ).toLowerCase() !== 'secevent+jwt') {
@@ -468,34 +756,110 @@ export class SignalsReceiver {
     if (payload.jti !== undefined && payload.jti !== jti) throw new OidcError('validation', 'the SET\'s jti is not the one it was delivered under');
     const events = payload.events as Record<string, Record<string, unknown>> | undefined;
     if (!events || typeof events !== 'object' || !Object.keys(events).length) throw new OidcError('validation', 'the SET carries no events');
+    return payload;
+  }
 
+  /**
+   * Applies a verified SET's events. `done` names the events already applied (by an earlier attempt);
+   * they are skipped, so a retry does not run a handler twice. With `iat` (a re-application from the
+   * retry list), a session created after it is not one the event is about, and is left alone.
+   */
+  async #apply(jti: string, payload: SetPayload, done: Set<string>, iat: number | undefined,
+    captured: Captured, pastWindow = false): Promise<void> {
+    // Past the window with a capture, recorded entries are deleted by marker. Otherwise (inside the
+    // window, or past it while the capture is still missing) unreadable entries are recorded.
+    const recording = !pastWindow || !captured.listed;
+    const events = payload.events as Record<string, Record<string, unknown>>;
     for (const [type, body] of Object.entries(events)) {
+      if (done.has(type)) continue;
       const subject = subjectOf(payload.sub_id ?? body?.subject, this.#config!.issuer);
-      const sessions = await this.#sessionsFor(type, subject);
+      let sessions: string[];
+      try {
+        sessions = await this.#sessionsFor(type, subject);
+      } catch (err) {
+        // The index could not answer (a store or key error): not "no sessions". Try again later.
+        throw new RetryLater(`the session index could not be read: ${(err as Error).message}`, { cause: err });
+      }
+      if (recording) captured.listed = true;
+      if (iat !== undefined && sessions.length) sessions = await this.#createdBy(sessions, iat);
       const ends = this.#options.endOn.includes(type) && sessions.length > 0;
+      const removesTokens = sessions.length > 0 && (ends || this.#options.removeTokensOn.includes(type));
       const event: SignalEvent = {
         type, payload: body ?? {}, subject, jti, sessions, ended: ends,
         iat: typeof payload.iat === 'number' ? payload.iat : undefined,
         txn: typeof payload.txn === 'string' ? payload.txn : undefined,
       };
-      if (ends) {
-        try {
-          await this.#options.onEndSessions(sessions, event);
-        } catch (err) {
-          this.#options.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const id of sessions) {
-            const gone = this.#followed.get(id);
-            this.#followed.delete(id);
-            await this.#index.remove(id);
-            try {
-              await this.#options.relyingParty?.removeSession(id);
-            } catch (err) {
-              this.#options.log.error(`ssf: removing the cached tokens of an ended session failed: ${(err as Error).message}`);
+      // Session by session: its tokens go first, then (for an ending event) its index row, so a
+      // session whose tokens are still cached is always still findable. The pass goes on past a
+      // session it cannot remove now (a store or key error) and raises once at the end. A session
+      // removed before the failure has left the index, so a redelivery would not find it again: the
+      // application is told about those now, before the SET goes the redelivery and retry-list way.
+      const removed: string[] = [];
+      let failure: unknown;
+      if (removesTokens) {
+        for (const id of sessions) {
+          let mine: boolean;
+          try {
+            mine = await this.#removeTokens(id, subject);
+          } catch (err) {
+            if (!unreadable(err)) {
+              failure ??= err;
+              continue;
             }
-            if (gone) {
+            // An entry this process cannot read is never deleted inside the window: the SET is
+            // left for redelivery. Its sign-in marker is recorded at the first failure. Past the
+            // window, the retry deletes it only if it was recorded then and still carries that
+            // marker; a newer sign-in, or one not recorded, is kept.
+            const marker = captured.markers.get(id);
+            if (recording || captured.unrecorded.has(id)) {
+              // Record the marker; one that cannot be read now (or a relying party that cannot
+              // read markers) keeps the item pending, and is read again at the next attempt.
+              if (marker === undefined) {
+                const rp = this.#options.relyingParty;
+                try {
+                  const now = typeof rp?.sessionSignInMarker === 'function' ? await rp.sessionSignInMarker(id) : undefined;
+                  if (now !== undefined) {
+                    captured.markers.set(id, now);
+                    captured.unrecorded.delete(id);
+                  } else if (typeof rp?.sessionSignInMarker !== 'function') {
+                    captured.unrecorded.add(id);
+                  } else {
+                    captured.unrecorded.delete(id); // nothing there any more
+                  }
+                } catch {
+                  captured.unrecorded.add(id);
+                }
+              }
+              failure ??= err;
+              continue;
+            }
+            const rp = this.#options.relyingParty;
+            // Not recorded once the list was read: a newer sign-in, kept.
+            if (marker === undefined) continue;
+            if (typeof rp?.removeUnreadableSession !== 'function') {
+              // Recorded, but this relying party cannot delete by marker: still pending.
+              failure ??= err;
+              continue;
+            }
+            try {
+              mine = await rp.removeUnreadableSession(id, marker);
+            } catch (removeErr) {
+              failure ??= removeErr;
+              continue;
+            }
+            if (!mine) continue;
+          }
+          if (!mine || ends) {
+            // A row whose local id now holds someone else's tokens is stale: forget it, leave the tokens.
+            const gone = this.#followed.get(id);
+            try {
+              await this.#index.remove(id);
+            } catch (err) {
+              failure ??= err;
+              continue;
+            }
+            this.#followed.delete(id);
+            if (mine && gone) {
               try {
                 await this.#reconcile(gone);
               } catch (err) {
@@ -503,8 +867,19 @@ export class SignalsReceiver {
               }
             }
           }
+          if (mine) removed.push(id);
         }
       }
+      if (failure !== undefined) {
+        if (ends && removed.length) await this.#tellEnded(removed, { ...event, sessions: removed });
+        throw new RetryLater(`removing the cached tokens of a session failed: ${(failure as Error).message}`, { cause: failure });
+      }
+      const live = removesTokens ? removed : sessions;
+      event.sessions = live;
+      if (ends && !live.length) event.ended = false;
+      // The library's own removals are done; a failure of the application's callback is logged and the
+      // SET acknowledged.
+      if (event.ended && !(await this.#tellEnded(live, event))) event.ended = false;
       for (const handler of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
         try {
           await handler(event);
@@ -512,7 +887,56 @@ export class SignalsReceiver {
           this.#options.log.error(`ssf: a handler for ${type} threw (SET ${jti} is still acknowledged): ${(err as Error).message}`);
         }
       }
+      done.add(type);
     }
+  }
+
+  /** Calls onEndSessions; a throw is logged with a fixed text and swallowed. Answers whether it returned. */
+  async #tellEnded(ids: string[], event: SignalEvent): Promise<boolean> {
+    try {
+      await this.#options.onEndSessions(ids, event);
+      return true;
+    } catch {
+      this.#options.log.error('ssf: the application\'s onEndSessions threw; the cached tokens and index rows were removed and the SET is acknowledged');
+      return false;
+    }
+  }
+
+  /**
+   * The sessions among `ids` created no later than `iat` (seconds, as a SET carries it; the same
+   * second counts) plus retryClockSkewMs; one whose creation is unknown counts too.
+   */
+  async #createdBy(ids: string[], iat: number): Promise<string[]> {
+    const out: string[] = [];
+    for (const id of ids) {
+      const created = (this.#followed.get(id) ?? (await this.#index.get?.(id)))?.createdAt;
+      // `iat` is whole seconds: a session from within that second counts as at it.
+      if (!created || Math.floor(created.getTime() / 1000) * 1000 <= iat * 1000 + this.#options.retryClockSkewMs) out.push(id);
+    }
+    return out;
+  }
+
+  #remember(jti: string): void {
+    this.#applied.set(jti, true);
+    while (this.#applied.size > APPLIED_JTIS) {
+      const oldest = this.#applied.keys().next().value;
+      if (oldest === undefined) break;
+      this.#applied.delete(oldest);
+    }
+  }
+
+  /**
+   * Removes one session's cached tokens through the relying party: only if they are the tracked
+   * person's, when the relying party can check that. Answers false for a stale row (the local id
+   * now holds someone else's tokens, which are kept). Throws when it cannot tell (a key or store error).
+   */
+  async #removeTokens(localId: string, subject: SubjectRef): Promise<boolean> {
+    const rp = this.#options.relyingParty;
+    if (!rp) return true;
+    const person = (await this.#index.get?.(localId))?.person ?? this.#followed.get(localId)?.person ?? subject.person;
+    if (person && typeof rp.removeSessionOf === 'function') return rp.removeSessionOf(localId, person);
+    await rp.removeSession(localId);
+    return true;
   }
 
   /**
@@ -521,13 +945,43 @@ export class SignalsReceiver {
    */
   async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (subject.idpSession) {
-      const found = await this.#index.byIdpSession(subject.idpSession);
-      if (found.length || type === EVENT.sessionRevoked) return found;
-    }
+    // Only CAEP session-revoked is about one provider session. Every other event is about the
+    // account, so a complex subject's `session` does not narrow it: every session of the user goes.
+    if (subject.idpSession && type === EVENT.sessionRevoked) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
-    if (subject.email) return this.#index.byEmail(subject.email);
+    if (subject.email) return this.#verifiedOnly(await this.#index.byEmail(subject.email));
+    // An account event that names only a provider session is about the people whose sessions came
+    // from it: every session of each of them goes. Only when no owner is known do just the sessions
+    // started from that provider session go.
+    if (subject.idpSession) return this.#ownersSessions(await this.#index.byIdpSession(subject.idpSession));
     return [];
+  }
+
+  /**
+   * The sessions among `ids` whose email was verified, as tracked here or as the index reads it back.
+   * One whose row says nothing about it (an index of the application's own, an older row) is not
+   * matched by email; it is still matched by its person and its provider session.
+   */
+  async #verifiedOnly(ids: string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const id of ids) {
+      const tracked = this.#followed.get(id) ?? (await this.#index.get?.(id));
+      if (tracked?.emailVerified === true) out.push(id);
+    }
+    return out;
+  }
+
+  /** Every session of the people who own `ids`; `ids` themselves when no owner is known. */
+  async #ownersSessions(ids: string[]): Promise<string[]> {
+    const owners = new Set<string>();
+    for (const id of ids) {
+      const person = (this.#followed.get(id) ?? (await this.#index.get?.(id)))?.person;
+      if (person) owners.add(person);
+    }
+    if (!owners.size) return ids;
+    const out = new Set<string>(ids);
+    for (const person of owners) for (const id of await this.#index.byPerson(person)) out.add(id);
+    return [...out];
   }
 
   #pepWantingEvents(): PepView | undefined {
@@ -639,7 +1093,7 @@ export class SignalsReceiver {
       if (!issuer) return undefined;
       return { format: 'iss_sub', iss: issuer, sub: session.person };
     }
-    if (session.email) return { format: 'email', email: session.email.toLowerCase() };
+    if (session.email && session.emailVerified === true) return { format: 'email', email: session.email.toLowerCase() };
     return undefined;
   }
 

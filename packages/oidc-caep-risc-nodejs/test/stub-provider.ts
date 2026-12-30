@@ -94,6 +94,8 @@ const PERSISTENT = {
   /** The access token lifetime, in seconds. */
   expiresIn: 300,
   refreshFails: false,
+  /** Each refresh token works once: a refresh spends it, as a provider that rotates refresh tokens does. */
+  singleUseRefresh: false,
   /** How long the token endpoint waits before answering, in milliseconds: a slow provider. */
   tokenDelayMs: 0,
   /** The client's public keys for private_key_jwt; unset, the RS256 key behind clientPem. */
@@ -106,6 +108,12 @@ const PERSISTENT = {
   encryptTo: undefined as { jwk: EncJwk; alg: string; enc: string } | undefined,
   /** Answer UserInfo as a signed JWT (application/jwt), encrypted when encryptTo is set. */
   userinfoJwt: false,
+  /** When set, access tokens are padded with filler to this many characters, the size of a real post-quantum JWT. */
+  accessTokenLength: 0,
+  /** When set, UserInfo reads the request and answers this status, as a server that refuses it does. */
+  userinfoStatus: undefined as number | undefined,
+  /** The Authorization and DPoP headers of every UserInfo request, as they arrived. */
+  userinfoRequests: [] as { authorization: string; dpop: string }[],
   /** Put an unsigned (alg none) token inside the JWE instead of the signed one. */
   unsignedIdToken: false,
 };
@@ -189,7 +197,7 @@ export async function startProvider(): Promise<Stub> {
       const key = header.jwk as Jwk;
       if (!key || 'd' in key || 'priv' in key) return '!jwk';
       // The library's own verifier, which takes every algorithm the library signs with.
-      const { payload } = verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
+      const { payload } = await verifyJws(proof, [key], { algorithms: [header.alg], what: 'the DPoP proof', owner: 'the proof' }) as { payload: Record<string, unknown> };
       const htu = `${stub.url}${new URL(req.url ?? '/', stub.url).pathname}`;
       if (payload.htm !== req.method) return '!htm';
       if (payload.htu !== htu) return '!htu';
@@ -224,7 +232,7 @@ export async function startProvider(): Promise<Stub> {
   }
 
   async function tokenFor(row: Issued, jkt: string | undefined): Promise<Record<string, unknown>> {
-    const accessToken = randomBytes(16).toString('hex');
+    const accessToken = randomBytes(16).toString('hex').padEnd(stub.accessTokenLength, 'x');
     const refreshToken = randomBytes(16).toString('hex');
     const now = Math.floor(Date.now() / 1000);
     const payload: Record<string, unknown> = {
@@ -273,7 +281,7 @@ export async function startProvider(): Promise<Stub> {
         const header = decodeProtectedHeader(assertion);
         const alg = String(header.alg);
         if (stub.tokenAuthAlgs && !stub.tokenAuthAlgs.includes(alg)) return false;
-        const { payload } = verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
+        const { payload } = await verifyJws(assertion, stub.clientJwks, { algorithms: [alg], what: 'the client assertion', owner: 'the client' });
         if (payload.iss !== CLIENT || payload.sub !== CLIENT || payload.aud !== stub.url) return false;
         stub.assertionAlgs.push(alg);
         return true;
@@ -290,7 +298,8 @@ export async function startProvider(): Promise<Stub> {
     }
   }
 
-  const server = http.createServer((req, res) => {
+  // Node's server stops at 16 KB of headers; a request with an ML-DSA-87 token and proof is larger.
+  const server = http.createServer({ maxHeaderSize: 64 * 1024 }, (req, res) => {
     let text = '';
     req.on('data', (chunk) => { text += chunk; });
     req.on('end', () => {
@@ -317,6 +326,8 @@ export async function startProvider(): Promise<Stub> {
         }
         if (url.pathname === '/userinfo') {
           const authorization = String(req.headers.authorization ?? '');
+          stub.userinfoRequests.push({ authorization, dpop: String(req.headers.dpop ?? '') });
+          if (stub.userinfoStatus) return json(stub.userinfoStatus, { error: 'refused' });
           const [scheme, token = ''] = authorization.split(' ');
           const row = access.get(token);
           if (!row) return json(401, { error: 'invalid_token' });
@@ -394,6 +405,7 @@ export async function startProvider(): Promise<Stub> {
             if (stub.refreshFails) return json(400, { error: 'invalid_grant' });
             const row = refresh.get(params.get('refresh_token') ?? '');
             if (!row) return json(400, { error: 'invalid_grant' });
+            if (stub.singleUseRefresh) refresh.delete(params.get('refresh_token') ?? '');
             // The refreshed ID token carries the acr the stub is set to now, so a test can show that
             // the refresh path does not check acr again.
             const minted = await tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);

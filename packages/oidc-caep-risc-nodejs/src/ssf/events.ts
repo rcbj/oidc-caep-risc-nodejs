@@ -59,6 +59,19 @@ export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
 ];
 
+/**
+ * The events that remove the matching sessions' cached tokens by default: every ending event, and
+ * the ones after which the tokens no longer say what is true — the credential changed, or the claims
+ * in the tokens changed. For these the application's session is not ended (unless the type is also
+ * in `endOn`); its next {@link RelyingParty.accessToken} finds no tokens, and the person signs in
+ * again. RISC identifier-changed is not among them, and not requested by default: to remove tokens
+ * on it, request it and add it here (`eventsRequested: [...DEFAULT_EVENTS_REQUESTED,
+ * EVENT.identifierChanged]`, `removeTokensOn: [...DEFAULT_TOKEN_REMOVING_EVENTS, EVENT.identifierChanged]`).
+ */
+export const DEFAULT_TOKEN_REMOVING_EVENTS: readonly string[] = [
+  ...DEFAULT_ENDING_EVENTS, EVENT.credentialChange, EVENT.tokenClaimsChange,
+];
+
 /** Who and what an event's subject names, in the terms the session index is searched by. */
 export interface SubjectRef {
   /** The person: an `iss_sub`'s `sub`, when its `iss` is the transmitter's issuer. */
@@ -93,14 +106,16 @@ export function subjectOf(subId: unknown, issuer: string): SubjectRef {
   if (format === 'complex' || (!format && (id.user || id.session))) {
     const user = simple(id.user as Record<string, unknown>, issuer);
     const session = simple(id.session as Record<string, unknown>, issuer);
-    if (user.sub) out.person = user.sub;
+    // A bare opaque subject is the subject identifier.
+    if (user.sub ?? user.opaque) out.person = (user.sub ?? user.opaque)!;
     if (user.email) out.email = user.email;
     const sessionId = session.opaque ?? session.sub;
     if (sessionId) out.idpSession = sessionId;
     return out;
   }
   const one = simple(id, issuer);
-  if (one.sub) out.person = one.sub;
+  // A bare opaque subject is the subject identifier, never a session.
+  if (one.sub ?? one.opaque) out.person = (one.sub ?? one.opaque)!;
   if (one.email) out.email = one.email;
   return out;
 }

@@ -806,7 +806,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         await receiver?.untrack(existing.sid);
         tell(existing.sid, 'replaced', {});
       }
-      await receiver?.track(trackedFromLogin(sid, login, new Date(until)));
+      try {
+        await receiver?.track(trackedFromLogin(sid, login, new Date(until)));
+      } catch (err) {
+        // A session the receiver does not follow could not be revoked: its tokens go, and the
+        // sign-in fails, rather than leave cached tokens nothing would remove.
+        endSession(sid);
+        await rp.removeSession(sid);
+        throw err;
+      }
       console.log(`signed in ${who(login)} (${login.subject}); ${order.length} account(s) in this browser`);
       const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
       res.writeHead(303, {

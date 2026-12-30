@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ResolvedConfig } from './config.ts';
 import { OidcError } from './errors.ts';
-import { JwsSigningKey, chooseAlgorithm } from './signing-key.ts';
+import { JwsSigningKey, chooseAlgorithm, signJws } from './signing-key.ts';
 
 /** application/x-www-form-urlencoded, which is how a Basic client id and secret are encoded (RFC 6749). */
 function formEncode(value: string): string {
@@ -51,7 +51,8 @@ export async function applyClientAuth(config: ResolvedConfig, key: SigningKey | 
   const now = Math.floor(Date.now() / 1000);
   let assertion: string;
   try {
-    assertion = key.sign(
+    assertion = await signJws(
+      key,
       { typ: 'JWT', ...(key.publicJwk.kid ? { kid: key.publicJwk.kid } : {}) },
       { iss: config.clientId, sub: config.clientId, aud: audience, jti: randomUUID(), iat: now, exp: now + 60 },
     );

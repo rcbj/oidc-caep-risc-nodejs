@@ -155,7 +155,7 @@ describe('the AuthZEN table', () => {
       const ask = async (slot: { rp: RelyingParty; store: MemoryTokenStore }) => {
         if (one.session === 'live' || one.session === 'ended') {
           const id = `authzen-case-${index}`;
-          await slot.store.set(id, {
+          await slot.rp.storeSession(id, {
             subject: login.subject, issuer: login.issuer, idToken: login.idToken, claims,
             accessToken: login.accessToken, tokenType: login.tokenType, expiresAt: Date.now() + 3_600_000,
           });

@@ -25,6 +25,16 @@ const expiring = (subject: string, refreshToken: string): CachedSession => ({
   tokenType: 'Bearer', refreshToken, expiresAt: Date.now() + 1000,
 });
 
+/** Rewrites a session's cached access token to expire within the refresh margin, so the next accessToken() refreshes. */
+async function expireSoon(rp: RelyingParty, session: string): Promise<void> {
+  const login = (await rp.sessionTokens(session))!;
+  await rp.storeSession(session, {
+    subject: login.subject, issuer: login.issuer, idToken: login.idToken, claims: login.claims,
+    accessToken: login.accessToken, tokenType: login.tokenType, expiresAt: Date.now() + 1000,
+    ...(login.refreshToken ? { refreshToken: login.refreshToken } : {}),
+  });
+}
+
 describe('concurrency: the relying party', { concurrency: 1 }, () => {
   let stub: Stub;
   before(async () => { stub = await startProvider(); });
@@ -86,7 +96,7 @@ describe('concurrency: the relying party', { concurrency: 1 }, () => {
     const store = new MemoryTokenStore();
     const rp = await RelyingParty.create(config(stub), { tokenStore: store });
     const { login } = await signIn(rp, { loginHint: 'refresh-1' }, { session: 's1' });
-    store.set('s1', { ...(await store.get('s1'))!, expiresAt: Date.now() + 1000 });
+    await expireSoon(rp, 's1');
     const before = stub.grants.length;
     const tokens = await Promise.all(Array.from({ length: 50 }, () => rp.accessToken('s1')));
     assert.deepEqual(stub.grants.slice(before), ['refresh_token']);
@@ -102,7 +112,7 @@ describe('concurrency: the relying party', { concurrency: 1 }, () => {
     for (let round = 0; round < 5; round++) {
       const session = `gone-${round}`;
       await signIn(rp, { loginHint: `gone-${round}` }, { session });
-      store.set(session, { ...(await store.get(session))!, expiresAt: Date.now() + 1000 });
+      await expireSoon(rp, session);
       const renewing = rp.accessToken(session);
       await new Promise((resolve) => setTimeout(resolve, 20));
       await rp.removeSession(session);
@@ -119,15 +129,15 @@ describe('concurrency: the relying party', { concurrency: 1 }, () => {
     const store = new MemoryTokenStore();
     const rp = await RelyingParty.create(config(stub), { tokenStore: store });
     await signIn(rp, { loginHint: 'first' }, { session: 'same' });
-    store.set('same', { ...(await store.get('same'))!, expiresAt: Date.now() + 1000 });
+    await expireSoon(rp, 'same');
     const renewing = rp.accessToken('same');
     await new Promise((resolve) => setTimeout(resolve, 20));
     const fresh = expiring('second', 'newer');
     fresh.expiresAt = Date.now() + 3_600_000;
-    store.set('same', fresh);
+    await rp.storeSession('same', fresh);
     const answered = await renewing;
     assert.equal(answered.accessToken, fresh.accessToken);
-    assert.equal((await store.get('same'))?.subject, 'second');
+    assert.equal((await rp.sessionTokens('same'))?.subject, 'second');
   });
 });
 
@@ -138,18 +148,18 @@ describe('concurrency: the memory stores', () => {
       await null;
       store.set(`k${i}`, expiring(`p${i}`, `r${i}`));
       await null;
-      assert.equal(store.get(`k${i}`)?.subject, `p${i}`);
+      assert.equal((store.get(`k${i}`) as CachedSession | undefined)?.subject, `p${i}`);
       if (i % 2) store.delete(`k${i}`);
     });
     assert.equal(store.size, 100);
-    for (let i = 0; i < 200; i += 2) assert.equal(store.get(`k${i}`)?.subject, `p${i}`);
+    for (let i = 0; i < 200; i += 2) assert.equal((store.get(`k${i}`) as CachedSession | undefined)?.subject, `p${i}`);
   });
 
   it('MemorySessionIndex finds and lists correctly under interleaved add, remove, find and list', async () => {
     const index = new MemorySessionIndex();
     const results = await together(300, async (i) => {
       await null;
-      index.add({ localId: `L${i}`, person: `p${i % 10}`, email: `P${i % 10}@x.test`, idpSession: `S${i}` });
+      index.add({ localId: `L${i}`, person: `p${i % 10}`, email: `P${i % 10}@x.test`, emailVerified: true, idpSession: `S${i}` });
       await null;
       const listed = index.list();
       assert.ok(listed.every((s) => s && typeof s.localId === 'string'));

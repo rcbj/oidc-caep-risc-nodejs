@@ -12,7 +12,7 @@
  * @packageDocumentation
  */
 
-export { RelyingParty } from './relying-party.ts';
+export { DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS, RelyingParty } from './relying-party.ts';
 export type {
   AccessToken, AuthorizeOptions, AuthorizeRequest, ClientCredentials, CompleteOptions, OidcLogin, RefreshOptions,
   RelyingPartyOptions, ResourceRequest, Transaction,
@@ -28,7 +28,9 @@ export {
 } from './jwe.ts';
 export type { DecryptOptions, DecryptedJwe, EncJwk, EncryptionKeyPair } from './jwe.ts';
 export { MemoryTokenStore } from './token-store.ts';
-export type { CachedSession, TokenStore } from './token-store.ts';
+export type { CachedSession, PlainStoredSession, StoredSession, TokenStore } from './token-store.ts';
+export { RandomCacheKeyProvider, StaticCacheKeyProvider, hashedSlot } from './cache-crypto.ts';
+export type { CacheKey, CacheKeyMaterial, CacheKeyProvider, SealedEntry } from './cache-crypto.ts';
 export type { HttpAnswer, TlsOptions } from './http.ts';
 export { ASYMMETRIC_JWS_ALGS, DEFAULT_SCOPES, discoverProvider, issuerFromMetadataUrl, validateProviderMetadata, wellKnownUrls } from './discovery.ts';
 export type { ProviderMetadata } from './discovery.ts';
@@ -40,7 +42,7 @@ export { SignalsReceiver } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions } from './ssf/receiver.ts';
 export { MemorySessionIndex, trackedFromLogin } from './ssf/session-index.ts';
 export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, DEFAULT_TOKEN_REMOVING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';
 export { POLICIES_CHANGED_EVENT, subjectId, subjectProperties, wantsEvents } from './pep-subject.ts';
 export type { PepLogin } from './pep-subject.ts';

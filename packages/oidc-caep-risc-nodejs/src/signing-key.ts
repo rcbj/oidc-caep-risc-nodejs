@@ -11,9 +11,17 @@
 // ML-DSA-65-ES384, ML-DSA-87-ES384, ML-DSA-44-Ed25519 (-07), ML-DSA-65-Ed25519 and ML-DSA-87-Ed448
 // (-03). A -07 key signs the -07 form (0x04 point, DER ECDSA half); a key in the -03 layout
 // (x || y, bare scalar) signs the -03 form.
+//
+// What the library itself sends (DPoP proofs, client assertions) is signed through signJws(), which
+// asks jose/algorithms.ts who signs: `jose` for RSA, ECDSA on the P curves and EdDSA on Ed25519,
+// and the signer below (the `iya` provider) for ES256K, Ed448, ML-DSA, SLH-DSA and the composites.
+// JwsSigningKey.sign() and signBytes() stay synchronous and are that signer, for every algorithm.
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { OidcError } from './errors.ts';
+import { jwsProvider } from './jose/algorithms.ts';
+import { iyaProvider } from './jose/iya.ts';
+import { standardProvider } from './jose/standard.ts';
 
 export interface Jwk {
   kty: string;
@@ -104,6 +112,9 @@ type Material =
   | { family: 'rsa' | 'ec' | 'ed' | 'pq'; key: KeyObject }
   | { family: 'composite'; spec: Composite; ml: KeyObject; trad: KeyObject; form: '07' | '03' };
 
+/** The private key of a single-key signing key, for `jose`; a composite has none. Set once, at construction. */
+const KEY_OBJECTS = new WeakMap<JwsSigningKey, KeyObject>();
+
 /** A loaded signing key: its algorithm, the public JWK that goes in a `jwk` header or a JWKS, and the private material. */
 export class JwsSigningKey {
   readonly alg: string;
@@ -115,6 +126,7 @@ export class JwsSigningKey {
     this.alg = alg;
     this.publicJwk = publicJwk;
     this.#material = material;
+    if (material.family !== 'composite') KEY_OBJECTS.set(this, material.key);
   }
 
   /** The algorithms this key can sign with: six for RSA, one for every other key. */
@@ -334,6 +346,17 @@ function loadAkp(jwk: Jwk): { material: Material; alg: string; jwk: Jwk } {
     if (err instanceof OidcError) throw err;
     throw refuse(`the AKP signing key could not be read: ${(err as Error).message}`, err);
   }
+}
+
+/**
+ * A compact JWS, as {@link JwsSigningKey.sign} makes it, signed by the provider jose/algorithms.ts
+ * names for `alg` and the key's curve: `jose` or this library's own signer.
+ */
+export async function signJws(key: JwsSigningKey, header: Record<string, unknown>, payload: Record<string, unknown> | Buffer,
+  alg: string = key.alg): Promise<string> {
+  if (!key.algorithms.includes(alg)) throw refuse(`this key signs ${key.algorithms.join(', ')}, not ${alg}`);
+  const provider = jwsProvider(alg, key.publicJwk.crv) === 'standard' ? standardProvider : iyaProvider;
+  return provider.sign({ alg, header, payload, keyObject: KEY_OBJECTS.get(key), signer: key });
 }
 
 /** RFC 7638 thumbprint, SHA-256, base64url. AKP keys: alg, kty, pub (RFC 9964). */
