@@ -141,11 +141,16 @@ describe('registration metadata and a Client ID Metadata Document', () => {
     assert.equal(pub.token_endpoint_auth_method, 'none');
   });
 
-  it('requires token_endpoint_auth_method on a document, because an absent method means none', () => {
-    assert.throws(() => clientIdMetadataDocument({ client_id: DOCUMENT_URL }),
-      rejectsConfig(/must name token_endpoint_auth_method/));
-    assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: 7 }),
-      rejectsConfig(/authentication method name/));
+  it('accepts a document with either authentication member, or with neither (a public client)', () => {
+    const neither = clientIdMetadataDocument({ client_id: DOCUMENT_URL });
+    assert.equal(Object.hasOwn(neither, 'token_endpoint_auth_method'), false);
+    assert.equal(Object.hasOwn(neither, 'token_endpoint_auth_methods_supported'), false);
+    const listOnly = clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_methods_supported: ['none'] });
+    assert.deepEqual(listOnly.token_endpoint_auth_methods_supported, ['none']);
+    assert.equal(Object.hasOwn(listOnly, 'token_endpoint_auth_method'), false);
+    assert.equal(clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_method: 'none' })
+      .token_endpoint_auth_method, 'none');
+    assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: 7 }), rejectsConfig(/authentication method name/));
   });
 
   it('refuses a secret method in token_endpoint_auth_methods_supported', () => {
@@ -173,11 +178,22 @@ describe('registration metadata and a Client ID Metadata Document', () => {
       rejectsConfig(/fragment/));
     assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://me:pw@app.example/client.json' }),
       rejectsConfig(/username or password/));
-    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/a/../client.json' }),
-      rejectsConfig(/dot path segment/));
-    for (const dotted of ['https://app.example/a/%2E%2e/client.json', 'https://app.example/a\\..\\client.json',
-      'https://app.example/./client.json']) {
-      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: dotted }), rejectsConfig(/dot path segment/));
+    const canonical = /is not written as the URL parser writes it/;
+    for (const changed of [
+      'https://app.example/a/../client.json', 'https://app.example/a/%2E%2e/client.json',
+      'https://app.example/a\\..\\client.json', 'https://app.example/./client.json',
+      'https://app.example/a/.\t./client.json', 'https://app.example/a/.\n./client.json',
+      'https://app.example/a/.\r./client.json', ' https://app.example/client.json',
+      'https://app.example/client.json ', 'HTTPS://app.example/client.json', 'https://App.example/client.json',
+      'https://bücher.example/client.json',
+    ]) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: changed }), rejectsConfig(canonical), JSON.stringify(changed));
+    }
+    for (const bare of ['https://app.example', 'https://app.example/', 'https://app.example:443/']) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: bare }), rejectsConfig(/no path other than \//));
+    }
+    for (const accepted of ['https://app.example:443/c', 'https://app.example:8443/c', 'https://xn--bcher-kva.example/c']) {
+      assert.equal(clientIdMetadataDocument({ ...DOC, client_id: accepted }).client_id, accepted);
     }
     const longQuery = `https://app.example/client.json${'?'.repeat(100000)}`;
     assert.equal(clientIdMetadataDocument({ ...DOC, client_id: longQuery }).client_id, longQuery);
@@ -243,6 +259,7 @@ describe('RelyingParty client metadata', () => {
     const document = rp.clientIdMetadataDocument();
     assert.equal(document.client_id, DOCUMENT_URL);
     assert.equal(document.token_endpoint_auth_method, 'private_key_jwt');
+    assert.deepEqual(document.token_endpoint_auth_methods_supported, ['private_key_jwt']);
     assert.equal(Object.hasOwn(document, 'client_secret'), false);
     const registered = rp.registrationMetadata();
     assert.equal(Object.hasOwn(registered, 'client_id'), false);
@@ -252,14 +269,23 @@ describe('RelyingParty client metadata', () => {
   it('refuses a document when clientId is not an https URL, and fields that change client_id or the method', async () => {
     const plain = await RelyingParty.create(signedConfig({ clientId: 'app' }));
     assert.throws(() => plain.clientIdMetadataDocument(), rejectsConfig(/client_id is not a URL/));
+    const bare = await RelyingParty.create(signedConfig({ clientId: 'https://app.example/' }));
+    assert.throws(() => bare.clientIdMetadataDocument(), rejectsConfig(/no path other than \//));
     const rp = await RelyingParty.create(signedConfig());
     assert.throws(() => rp.clientIdMetadataDocument({ client_id: 'https://other.example/client.json' }),
       rejectsConfig(/configured clientId/));
     assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_method: 'none' }),
       rejectsConfig(/must be private_key_jwt/));
-    assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_methods_supported: ['client_secret_basic'] }),
-      rejectsConfig(/token_endpoint_auth_methods_supported client_secret_basic/));
-    const same = rp.clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_method: 'private_key_jwt' });
+    for (const listed of [['none'], ['private_key_jwt', 'none'], [], 'private_key_jwt']) {
+      assert.throws(() => rp.clientIdMetadataDocument({ token_endpoint_auth_methods_supported: listed }),
+        rejectsConfig(/must be \[private_key_jwt\]/));
+    }
+    assert.throws(() => rp.clientIdMetadataDocument({ client_id: `${DOCUMENT_URL} ` }), rejectsConfig(/configured clientId/));
+    const same = rp.clientIdMetadataDocument({
+      client_id: DOCUMENT_URL,
+      token_endpoint_auth_method: 'private_key_jwt',
+      token_endpoint_auth_methods_supported: ['private_key_jwt'],
+    });
     assert.equal(same.client_id, DOCUMENT_URL);
   });
 });

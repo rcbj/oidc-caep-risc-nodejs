@@ -388,12 +388,13 @@ export class RelyingParty {
   /**
    * A Client ID Metadata Document for this client (draft-ietf-oauth-client-id-metadata-document-03):
    * `client_id`, the redirect URI, the post-logout redirect when one is configured,
-   * `token_endpoint_auth_method`, and `scope`, with `fields` added. The document cannot carry a shared
+   * `token_endpoint_auth_method` and `token_endpoint_auth_methods_supported` (§5 recommends the list),
+   * and `scope`, with `fields` added. The document cannot carry a shared
    * secret, and an absent method would mean `none` (§4.1, §5), so a relying party configured with
    * `client_secret_basic` or `client_secret_post` is refused rather than published as a public client;
    * only `private_key_jwt` produces a document. The configured client identifier must be the https URL
-   * the document is published at (§3, §4). `fields` may repeat `client_id` and
-   * `token_endpoint_auth_method` but not change them.
+   * the document is published at (§3, §4). `fields` may repeat `client_id`,
+   * `token_endpoint_auth_method` and `token_endpoint_auth_methods_supported` but not change them.
    */
   clientIdMetadataDocument(fields: Record<string, unknown> = {}): Record<string, unknown> {
     const auth = this.config.tokenEndpointAuthMethod;
@@ -410,10 +411,17 @@ export class RelyingParty {
     if (Object.hasOwn(fields, 'token_endpoint_auth_method') && fields.token_endpoint_auth_method !== auth) {
       throw new OidcError('config', `token_endpoint_auth_method in this Client ID Metadata Document must be ${auth}`);
     }
+    if (Object.hasOwn(fields, 'token_endpoint_auth_methods_supported')) {
+      const listed = fields.token_endpoint_auth_methods_supported;
+      if (!Array.isArray(listed) || listed.length !== 1 || listed[0] !== auth) {
+        throw new OidcError('config', `token_endpoint_auth_methods_supported in this Client ID Metadata Document must be [${auth}]`);
+      }
+    }
     return buildClientIdMetadataDocument({
       client_id: clientId,
       ...this.#clientMetadataFields(fields),
       token_endpoint_auth_method: auth,
+      token_endpoint_auth_methods_supported: [auth],
     }, {
       authorizationGrantProfilesSupported: this.config.authorizationGrantProfilesSupported,
     });

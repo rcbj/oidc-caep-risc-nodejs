@@ -123,28 +123,14 @@ export function dynamicRegistrationMetadata(
 }
 
 /**
- * Whether the path of `rest` (a URL after its `scheme://`, with no fragment) has a `.` or `..` segment.
- * The URL parser removes them, so the raw text is read. It also reads a backslash as `/` and `%2e` as `.`, so
- * those are matched too. No regular expression: the input is the caller's.
- */
-function hasDotSegment(rest: string): boolean {
-  const query = rest.indexOf('?');
-  const beforeQuery = query < 0 ? rest : rest.slice(0, query);
-  const slash = beforeQuery.indexOf('/');
-  const backslash = beforeQuery.indexOf('\\');
-  const starts = [slash, backslash].filter((index) => index >= 0);
-  if (starts.length === 0) return false;
-  const path = beforeQuery.slice(Math.min(...starts)).replaceAll('\\', '/');
-  return path.split('/').some((segment) => {
-    const plain = segment.toLowerCase().replaceAll('%2e', '.');
-    return plain === '.' || plain === '..';
-  });
-}
-
-/**
- * Why `value` cannot be a Client ID Metadata Document URL, or `undefined` when it can. The document's
- * `client_id` is the URL it is published at (draft-ietf-oauth-client-id-metadata-document-03 §3, §4):
- * an `https` URL with no fragment, no username or password, and no `.` or `..` path segment.
+ * Why `value` cannot be a Client ID Metadata Document URL, or `undefined` when it can. Internal: the
+ * document builders call it; it is not exported from the package. The document's `client_id` is the URL
+ * it is published at, compared as a string (draft-ietf-oauth-client-id-metadata-document-03 §3, §4): an
+ * `https` URL with a path other than `/`, no fragment, and no username or password. It must also be
+ * written exactly as the URL parser writes it (`href`, or `href` with an explicit `:443` after the host).
+ * That refuses what the parser would change before the server fetched it: a `.` or `..` segment
+ * (including `%2e` and a backslash), a tab, newline or carriage return the parser strips, leading or
+ * trailing spaces, an uppercase scheme or host, and a Unicode host the server fetches as punycode.
  */
 export function clientIdUrlProblem(value: unknown): string | undefined {
   if (typeof value !== 'string' || value === '') return 'is missing';
@@ -157,7 +143,10 @@ export function clientIdUrlProblem(value: unknown): string | undefined {
   if (url.protocol !== 'https:') return 'is not an https URL';
   if (value.includes('#')) return 'has a fragment';
   if (url.username !== '' || url.password !== '') return 'has a username or password';
-  if (hasDotSegment(value.slice(url.protocol.length + 2))) return 'has a dot path segment';
+  if (url.pathname === '/') return 'has no path other than /';
+  // The parser drops a default :443, which §3 still counts as a distinct, valid URL.
+  const withPort = `${url.protocol}//${url.host}:443${url.pathname}${url.search}`;
+  if (value !== url.href && !(url.port === '' && value === withPort)) return 'is not written as the URL parser writes it';
   return undefined;
 }
 
@@ -173,11 +162,10 @@ function refuseSecretMethod(method: unknown, member: string): void {
 /**
  * A Client ID Metadata Document: the same metadata, which the client publishes at its `client_id` URL
  * (draft-ietf-oauth-client-id-metadata-document-03). `client_id` is required and must be that https URL
- * (§3, §4). `token_endpoint_auth_method` is required too, because an absent method means `none` (§4.1,
- * §5) and a confidential client would be published as a public one. A shared secret cannot be
- * established this way, so `client_secret`, `client_secret_expires_at` and a secret method, in
- * `token_endpoint_auth_method` or in `token_endpoint_auth_methods_supported`, are refused. The profiles
- * list follows the same rule as {@link dynamicRegistrationMetadata}.
+ * (§3, §4). `token_endpoint_auth_method` and `token_endpoint_auth_methods_supported` are both optional
+ * (§5): with neither, the document describes a public client. A shared secret cannot be established this
+ * way, so `client_secret`, `client_secret_expires_at` and a secret method, in either member, are refused.
+ * The profiles list follows the same rule as {@link dynamicRegistrationMetadata}.
  */
 export function clientIdMetadataDocument(
   fields: Record<string, unknown> = {},
@@ -189,10 +177,9 @@ export function clientIdMetadataDocument(
   if (Object.hasOwn(doc, 'client_secret') || Object.hasOwn(doc, 'client_secret_expires_at')) {
     throw new OidcError('config', 'a Client ID Metadata Document must not include a client secret');
   }
-  if (!Object.hasOwn(doc, 'token_endpoint_auth_method')) {
-    throw new OidcError('config', 'a Client ID Metadata Document must name token_endpoint_auth_method, because an absent method means none');
+  if (Object.hasOwn(doc, 'token_endpoint_auth_method')) {
+    refuseSecretMethod(doc.token_endpoint_auth_method, 'token_endpoint_auth_method');
   }
-  refuseSecretMethod(doc.token_endpoint_auth_method, 'token_endpoint_auth_method');
   if (Object.hasOwn(doc, 'token_endpoint_auth_methods_supported')) {
     const methods = doc.token_endpoint_auth_methods_supported;
     if (!Array.isArray(methods) || methods.length === 0) {
