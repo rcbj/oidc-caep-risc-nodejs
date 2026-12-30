@@ -64,6 +64,8 @@ export interface SignalsReceiverOptions {
    */
   relyingParty?: {
     removeSession(session: string): unknown;
+    /** The token cache's absolute lifetime in milliseconds, 0 when off: part of a retry item's deadline. */
+    readonly absoluteLifetime?: number;
     /**
      * Removes the session's tokens only if they are `subject`'s (see
      * {@link RelyingParty.removeSessionOf}). Used when present; a relying party without it gets
@@ -193,17 +195,27 @@ interface Captured {
   listed: boolean;
   /** Local id to the sign-in marker its entry carried then. */
   markers: Map<string, string>;
+  /**
+   * Local ids of unreadable entries whose marker could not be read when they were listed (or that
+   * this relying party cannot read markers for): the item stays pending, and the marker is read again.
+   */
+  unrecorded: Set<string>;
 }
 
-const newCapture = (): Captured => ({ listed: false, markers: new Map() });
+const newCapture = (): Captured => ({ listed: false, markers: new Map(), unrecorded: new Set() });
+
+/** A retry item's lifetime beyond the window and the sessions' lifetime. */
+const RETRY_DEADLINE_SLACK_MS = 60_000;
+/** The sessions' lifetime a retry deadline counts when the token cache's absolute lifetime is off. */
+const RETRY_DEADLINE_NO_LIFETIME_MS = 30 * 24 * 60 * 60_000;
 
 /** A verified SET's claims: what applying it needs. */
 type SetPayload = Record<string, unknown>;
 
 /** Work the receiver applies again at the start of every poll until it succeeds. */
 type RetryItem =
-  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined; captured: Captured }
-  | { kind: 'evicted'; localId: string };
+  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined; captured: Captured; deadline: number }
+  | { kind: 'evicted'; localId: string; deadline: number };
 
 export class SignalsReceiver {
   readonly #options: Omit<SignalsReceiverOptions, 'eventsRequested'> & {
@@ -288,7 +300,7 @@ export class SignalsReceiver {
           try {
             await this.#options.relyingParty?.removeSession(localId);
           } catch {
-            this.#enqueue({ kind: 'evicted', localId });
+            this.#enqueue({ kind: 'evicted', localId, deadline: this.#deadline(this.#options.now()) });
           }
         })();
       },
@@ -651,7 +663,18 @@ export class SignalsReceiver {
     // what a late re-application ends.
     const failedAt = Math.floor(first / 1000);
     const iat = typeof payload.iat === 'number' ? Math.min(payload.iat, failedAt) : failedAt;
-    this.#enqueue({ kind: 'event', jti, payload, done, iat, captured });
+    this.#enqueue({ kind: 'event', jti, payload, done, iat, captured, deadline: this.#deadline(first) });
+  }
+
+  /**
+   * When a retry item stops being tried: its first failure, plus the window, plus the longest a
+   * session it could be about can live (the token cache's absolute lifetime, or 30 days when that is
+   * off), plus a minute.
+   */
+  #deadline(firstFailure: number): number {
+    const lifetime = this.#options.relyingParty?.absoluteLifetime;
+    const sessions = typeof lifetime === 'number' && lifetime > 0 ? lifetime : RETRY_DEADLINE_NO_LIFETIME_MS;
+    return firstFailure + this.#options.retryWindowMs + sessions + RETRY_DEADLINE_SLACK_MS;
   }
 
   #enqueue(item: RetryItem): void {
@@ -671,7 +694,12 @@ export class SignalsReceiver {
   async #applyRetries(): Promise<void> {
     if (!this.#retry.length) return;
     const started = this.#options.now();
-    const items = this.#retry;
+    // Items past their deadline go first, untried; one line for the pass that drops any.
+    const live = this.#retry.filter((item) => item.deadline >= started);
+    if (live.length < this.#retry.length) {
+      this.#options.log.error('ssf: retry items past their deadline were dropped');
+    }
+    const items = live;
     this.#retry = [];
     let tried = 0;
     while (tried < items.length && tried < RETRY_BUDGET_ITEMS && this.#options.now() - started < RETRY_BUDGET_MS) {
@@ -783,20 +811,36 @@ export class SignalsReceiver {
             // window, the retry deletes it only if it was recorded then and still carries that
             // marker; a newer sign-in, or one not recorded, is kept.
             const marker = captured.markers.get(id);
-            if (recording) {
+            if (recording || captured.unrecorded.has(id)) {
+              // Record the marker; one that cannot be read now (or a relying party that cannot
+              // read markers) keeps the item pending, and is read again at the next attempt.
               if (marker === undefined) {
+                const rp = this.#options.relyingParty;
                 try {
-                  const now = await this.#options.relyingParty?.sessionSignInMarker?.(id);
-                  if (now !== undefined) captured.markers.set(id, now);
+                  const now = typeof rp?.sessionSignInMarker === 'function' ? await rp.sessionSignInMarker(id) : undefined;
+                  if (now !== undefined) {
+                    captured.markers.set(id, now);
+                    captured.unrecorded.delete(id);
+                  } else if (typeof rp?.sessionSignInMarker !== 'function') {
+                    captured.unrecorded.add(id);
+                  } else {
+                    captured.unrecorded.delete(id); // nothing there any more
+                  }
                 } catch {
-                  // Not recorded: the retry keeps this entry rather than guess.
+                  captured.unrecorded.add(id);
                 }
               }
               failure ??= err;
               continue;
             }
             const rp = this.#options.relyingParty;
-            if (marker === undefined || typeof rp?.removeUnreadableSession !== 'function') continue;
+            // Not recorded once the list was read: a newer sign-in, kept.
+            if (marker === undefined) continue;
+            if (typeof rp?.removeUnreadableSession !== 'function') {
+              // Recorded, but this relying party cannot delete by marker: still pending.
+              failure ??= err;
+              continue;
+            }
             try {
               mine = await rp.removeUnreadableSession(id, marker);
             } catch (removeErr) {

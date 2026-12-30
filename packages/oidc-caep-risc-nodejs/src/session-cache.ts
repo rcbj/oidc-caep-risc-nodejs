@@ -94,6 +94,8 @@ export class SessionCache {
   readonly #namespace: string;
   readonly #idle: number;
   readonly #absolute: number;
+  /** Milliseconds a session lasts after its sign-in; 0 when that is off. */
+  readonly absoluteLifetime: number;
   readonly #now: () => number;
 
   constructor(options: SessionCacheOptions) {
@@ -102,6 +104,7 @@ export class SessionCache {
     this.#namespace = options.namespace;
     this.#idle = options.idleTimeout;
     this.#absolute = options.absoluteLifetime;
+    this.absoluteLifetime = options.absoluteLifetime;
     this.#now = options.now ?? Date.now;
     Object.defineProperty(this, Symbol.for('nodejs.util.inspect.custom'), { value: () => 'SessionCache {}', enumerable: false });
   }

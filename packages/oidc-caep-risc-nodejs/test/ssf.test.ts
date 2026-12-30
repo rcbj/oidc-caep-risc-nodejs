@@ -1249,6 +1249,7 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       readerKeys?: (k1: Buffer, indexKey: Buffer) => CacheKeyProvider;
       sessionIndex?: SessionIndex;
       retryListSize?: number;
+      receiverParty?: (b: RelyingParty) => object;
     } = {}) => {
       const rows = new Map<string, string>();
       const k1 = randomBytes(32);
@@ -1269,7 +1270,7 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       const receiver = new SignalsReceiver({
         transmitter: stub.url,
         headers: () => ({ authorization: 'Bearer app-token' }),
-        relyingParty: b,
+        relyingParty: (options.receiverParty?.(b) ?? b) as RelyingParty,
         addSubjects: false,
         onEndSessions: (ids) => { ended.push([...ids].sort()); },
         pollIntervalMs: 60_000,
@@ -1448,6 +1449,55 @@ describe('Shared Signals events remove cached tokens through the store', { concu
       assert.ok(!/L-|jo|kit|IDP-/.test(dropped[0]!), 'a fixed text');
     });
 
+    it('an entry whose marker could not be read when it was listed stays pending, and is deleted once it is read', async () => {
+      let reads = 0;
+      let watched = '';
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses({
+        onGet: (slot) => {
+          if (slot !== watched) return;
+          reads += 1;
+          if (reads === 2) throw new Error('the store is unavailable'); // the marker read at the first failure
+        },
+      });
+      const max = old(session('L-m9', 'max', 'IDP-M9'));
+      await a.storeSession(max.localId, cachedFor(max, 'm9'));
+      await receiver.track(max);
+      watched = slotOf(max.localId);
+      deliver(stub, EVENT.accountDisabled, userOf('max'));
+      await receiver.pollOnce(); // the first failure; its marker read fails
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // the retry reads the marker: still pending
+      assert.ok(rows.has(slotOf(max.localId)), 'not settled while the entry is there');
+      await receiver.pollOnce(); // the next retry deletes it by marker
+      assert.ok(!rows.has(slotOf(max.localId)), 'deleted');
+    });
+
+    it('a relying party that cannot read markers keeps the item pending rather than settle it', async () => {
+      let reads = 0;
+      let watched = '';
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses({
+        onGet: (slot) => { if (slot === watched) reads += 1; },
+        receiverParty: (b) => ({
+          removeSession: (id: string) => b.removeSession(id),
+          removeSessionOf: (id: string, subject: string) => b.removeSessionOf(id, subject),
+        }),
+      });
+      const nia = old(session('L-n9', 'nia', 'IDP-N9'));
+      await a.storeSession(nia.localId, cachedFor(nia, 'n9'));
+      await receiver.track(nia);
+      watched = slotOf(nia.localId);
+      deliver(stub, EVENT.accountDisabled, userOf('nia'));
+      await receiver.pollOnce();
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // a retry
+      const before = reads;
+      await receiver.pollOnce(); // and another: still tried
+      assert.ok(reads > before, 'still pending');
+      assert.ok(rows.has(slotOf(nia.localId)), 'kept');
+    });
+
     it('past the window a row that changes between the read and the delete is not deleted blindly', async () => {
       let race: ((slot: string, rows: Map<string, string>) => void) | undefined;
       const { rows, a, clock, receiver, slotOf } = await twoProcesses({ onGet: (slot, map) => race?.(slot, map) });
@@ -1520,6 +1570,96 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     it('a session whose email_verified is true is ended by an event naming its email', async () => {
       assert.deepEqual(await run('ned', true, byEmail('ned')), [['L-ned']]);
     });
+  });
+
+  it('a retry item past its deadline is dropped untried, with one line, and one just inside it is applied', async () => {
+    const rows = new Map<string, string>();
+    const keys = new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', randomBytes(32));
+    let broken = true;
+    class Broken extends SharedMapStore {
+      override async compareAndSet(slot: string, expected: string | undefined, next: StoredSession | null): Promise<boolean> {
+        if (next === null && broken) throw new Error('the store is unavailable');
+        return super.compareAndSet(slot, expected, next);
+      }
+    }
+    const lifetime = 3_600_000;
+    const rp = await RelyingParty.create(providerConfig(provider), { tokenStore: new Broken(rows), cacheKeyProvider: keys, absoluteLifetime: lifetime });
+    const start = Date.now();
+    let clock = start;
+    const errors: string[] = [];
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'Bearer app-token' }),
+      relyingParty: rp,
+      addSubjects: false,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      log: { info() {}, warn() {}, error(line: string) { errors.push(line); } },
+    });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce(); // the poll start() began
+    const early = { ...session('L-o9', 'oz', 'IDP-O9'), createdAt: new Date(start - 60_000) };
+    const late = { ...session('L-p9', 'pia', 'IDP-P9'), createdAt: new Date(start - 60_000) };
+    for (const one of [early, late]) {
+      await rp.storeSession(one.localId, cachedFor(one, one.localId));
+      await receiver.track(one);
+    }
+    deliver(stub, EVENT.accountDisabled, userOf('oz'));
+    await receiver.pollOnce(); // oz's first failure, at start
+    clock = start + 10_000;
+    deliver(stub, EVENT.accountDisabled, userOf('pia'));
+    await receiver.pollOnce(); // pia's first failure, ten seconds later
+    clock = start + 900_000 + 10_000;
+    await receiver.pollOnce(); // both refused and retry-listed
+    broken = false;
+    clock = start + 900_000 + lifetime + 60_000 + 5_000; // past oz's deadline, inside pia's
+    await receiver.pollOnce();
+    assert.ok(await rp.sessionTokens(early.localId), 'dropped, not applied');
+    assert.equal(await rp.sessionTokens(late.localId), undefined, 'applied');
+    assert.deepEqual(ended, [['L-p9']]);
+    assert.equal(errors.filter((line) => /past their deadline/.test(line)).length, 1, 'one line');
+    await receiver.pollOnce();
+    assert.equal(errors.filter((line) => /past their deadline/.test(line)).length, 1, 'only for the pass that dropped');
+  });
+
+  it('an email is compared without case, and only when verified', async () => {
+    const tracked = (localId: string, verified: boolean) => ({ localId, email: 'Example@IdP.test', ...(verified ? { emailVerified: true } : {}) });
+    for (const verified of [true, false]) {
+      const ended: string[][] = [];
+      const receiver = receiverFor(undefined, (ids) => { ended.push([...ids]); });
+      await receiver.start();
+      receiver.stop();
+      await receiver.pollOnce();
+      await receiver.track(tracked(`L-q9-${verified}`, verified));
+      deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'example@idp.test' });
+      await receiver.pollOnce();
+      assert.deepEqual(ended, verified ? [[`L-q9-${verified}`]] : [], `verified: ${verified}`);
+    }
+  });
+
+  it('a bare opaque subject is the subject identifier', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push([...ids].sort()); });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce();
+    const one = session('L-r9', 'rae', 'IDP-R9');
+    const two = session('L-r8', 'rae', 'IDP-R8');
+    const sam = session('L-s9', 'sol', 'IDP-S9');
+    for (const s of [one, two, sam]) await receiver.track(s);
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:rae' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-r8', 'L-r9']], 'the person\'s sessions');
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-S9' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-r8', 'L-r9']], 'an opaque id equal to a session id ends nothing');
+    deliver(stub, EVENT.accountDisabled, { format: 'complex', user: { format: 'opaque', id: 'urn:uuid:sol' } });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-r8', 'L-r9'], ['L-s9']], 'a complex subject\'s opaque user');
   });
 
   it('the default memory index keeps nothing in the clear', () => {

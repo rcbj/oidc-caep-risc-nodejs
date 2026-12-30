@@ -198,6 +198,11 @@ export class RelyingParty {
   readonly config: ResolvedConfig;
   /** The provider's metadata, loaded by {@link RelyingParty.create}. */
   readonly metadata: ProviderMetadata;
+
+  /** The token cache's absolute lifetime in milliseconds (`absoluteLifetime`); 0 when it is off. */
+  get absoluteLifetime(): number {
+    return this.#cache.absoluteLifetime;
+  }
   readonly #key: SigningKey | undefined;
   readonly #dpop: DpopSigner | undefined;
   /** This client's private encryption keys, for JWE ID Tokens and UserInfo. */
