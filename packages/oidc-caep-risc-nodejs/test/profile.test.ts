@@ -409,9 +409,11 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
       const store = new MemoryTokenStore();
       const bare = await RelyingParty.create(config(stub), { tokenStore: store });
       const { login } = await signIn(bare, {}, { session: 'no-refresh' });
-      const cached = store.get('no-refresh')!;
-      const { refreshToken: _dropped, ...withoutRefresh } = cached;
-      store.set('no-refresh', withoutRefresh);
+      assert.equal(store.size, 1);
+      await bare.storeSession('no-refresh', {
+        subject: login.subject, issuer: login.issuer, idToken: login.idToken, claims: login.claims,
+        accessToken: login.accessToken, tokenType: login.tokenType, expiresAt: Date.now() + 1000,
+      });
       assert.ok(login.refreshToken);
       await assert.rejects(() => bare.accessToken('no-refresh'), rejectsWith('protocol', /no refresh token/));
       assert.equal(store.size, 0);
@@ -435,12 +437,19 @@ describe('the client profile (#31)', { concurrency: 1 }, () => {
           rows.delete(session);
         },
       };
-      const one = await RelyingParty.create(config(stub), { tokenStore: shared });
-      const two = await RelyingParty.create(config(stub), { tokenStore: shared });
+      const warnings: string[] = [];
+      const log = { warn: (line: string) => { warnings.push(line); } };
+      const one = await RelyingParty.create(config(stub), { tokenStore: shared, log });
+      const two = await RelyingParty.create(config(stub), { tokenStore: shared, log });
       const { login } = await signIn(one, {}, { session: 'shared-1' });
       assert.equal((await two.accessToken('shared-1')).accessToken, login.accessToken);
       await two.removeSession('shared-1');
-      assert.deepEqual(calls, ['set shared-1', 'get shared-1', 'delete shared-1']);
+      // The store is keyed by the SHA-256 of the session id, never the id itself.
+      const slot = createHash('sha256').update('shared-1').digest('base64url');
+      assert.deepEqual(calls, [`set ${slot}`, `get ${slot}`, `delete ${slot}`]);
+      // No cacheKeyProvider: plain entries as before, and one warning per relying party naming the option.
+      assert.equal(warnings.length, 2);
+      assert.match(warnings[0]!, /cacheKeyProvider/);
     });
   });
 

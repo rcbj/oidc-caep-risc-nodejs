@@ -94,6 +94,8 @@ const PERSISTENT = {
   /** The access token lifetime, in seconds. */
   expiresIn: 300,
   refreshFails: false,
+  /** Each refresh token works once: a refresh spends it, as a provider that rotates refresh tokens does. */
+  singleUseRefresh: false,
   /** How long the token endpoint waits before answering, in milliseconds: a slow provider. */
   tokenDelayMs: 0,
   /** The client's public keys for private_key_jwt; unset, the RS256 key behind clientPem. */
@@ -403,6 +405,7 @@ export async function startProvider(): Promise<Stub> {
             if (stub.refreshFails) return json(400, { error: 'invalid_grant' });
             const row = refresh.get(params.get('refresh_token') ?? '');
             if (!row) return json(400, { error: 'invalid_grant' });
+            if (stub.singleUseRefresh) refresh.delete(params.get('refresh_token') ?? '');
             // The refreshed ID token carries the acr the stub is set to now, so a test can show that
             // the refresh path does not check acr again.
             const minted = await tokenFor({ ...row, acr: stub.acr ?? '' }, jkt);

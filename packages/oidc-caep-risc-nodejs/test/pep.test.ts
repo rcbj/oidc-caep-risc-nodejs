@@ -229,18 +229,18 @@ describe('the embedded PEP', () => {
       assert.equal(decisions(), 0, 'the PEP was not asked');
 
       // Signed out, or ended by a CAEP session-revoked: the receiver calls removeSession.
-      await store.set('revoked', cached);
+      await rp.storeSession('revoked', cached);
       await rp.removeSession('revoked');
       assert.equal((await rp.decideSession('revoked', access)).kind, 'Deny');
       assert.equal(decisions(), 0, 'the PEP was not asked');
 
       // Expired with no refresh token: accessToken() ends the session, and it is then denied.
-      await store.set('expired', { ...cached, expiresAt: Date.now() - 1000 });
+      await rp.storeSession('expired', { ...cached, expiresAt: Date.now() - 1000 });
       await assert.rejects(() => rp.accessToken('expired'));
       assert.equal((await rp.decideSession('expired', access)).kind, 'Deny');
       assert.equal(decisions(), 0, 'the PEP was not asked');
 
-      await store.set('live', cached);
+      await rp.storeSession('live', cached);
       const live = await rp.decideSession('live', access);
       assert.equal(decisions(), 1, 'a live session is decided by the PEP');
       assert.equal(live.kind, 'Unavailable');

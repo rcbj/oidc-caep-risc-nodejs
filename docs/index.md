@@ -12,7 +12,7 @@ A **confidential OpenID Connect client** for **server-side** Node.js application
 - **ID tokens checked** against the provider's JWKS: RS256 by default (`idTokenSigningAlgs` widens it to any of the [signature algorithms](algorithms.md#signature-algorithms), an HMAC one only when named, and every allowed algorithm must be advertised; `none` never), `typ` and `at_hash` required (`requireIdTokenTypAndAtHash`), issuer, audience, nonce, age, `iat` not in the future, `c_hash`, and `acr` when `acr_values` was requested.
 - **DPoP** (RFC 9449, `dpop: auto` by default): an ES256 key per relying party, a proof on the PAR and token requests, on UserInfo and on every call to the Shared Signals transmitter, `dpop_jkt` on the authorization request, and the `DPoP-Nonce` retry.
 - **Pushed authorization** (`par: auto`), always used when the provider requires it.
-- **A per-session token cache**: `accessToken(session)` returns a valid access token, refreshing it when it has 30 seconds or less left. The store can be replaced by a shared one.
+- **A per-session token cache**: `accessToken(session)` returns a valid access token, refreshing it when it has 30 seconds or less left. Entries are encrypted, keyed by a hash of the session id, expire when idle or old, and are removed by CAEP and RISC events. The store can be replaced by a shared one. See [The token cache](token-cache.md).
 - **CAEP and RISC** on one Shared Signals poll stream, authenticated with the application's own client-credentials token (`ssf.manage`). The default is on. `signals: false` turns CAEP and RISC off, drops those two scopes, and does not contact a transmitter.
 
 It is TypeScript and works from JavaScript, needs no web framework, and has two runtime dependencies, [`jose`](https://github.com/panva/jose) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (for KMAC256), both MIT; `jose` verifies, signs and decrypts the algorithms it implements; the post-quantum and other algorithms it does not yet implement are this library's own node:crypto code ([Signature and encryption algorithms](algorithms.html)). A `pep` section also needs [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit (`npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`). iya-pep is also on npm as `iya-pep`, but this library still names that commit. Without a `pep` section the process does not load it, and a `pep` section without it is refused. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/).
@@ -29,6 +29,7 @@ npm install oidc-caep-risc-nodejs
 
 - **[Server-side guide](guide.md):** the configuration, the login route, the callback, and the session.
 - **[Handling CAEP and RISC events](signals.md):** what the receiver ends, and how it authenticates.
+- **[The token cache](token-cache.md):** encryption, key providers, lifetimes, refresh across processes, every default.
 - **[Configuration and API reference](reference.md):** every setting, what is checked, and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the confidential client.

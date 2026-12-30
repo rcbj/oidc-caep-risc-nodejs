@@ -22,6 +22,23 @@ Anything else is delivered to `on` and left in place. `credential-change` is rec
 
 Pass `endOn` to choose a different set. The URIs are on `EVENT` in [the reference](../README.md).
 
+With `relyingParty` set, the matching sessions' cached tokens are also removed, through the token store, so every process sharing it sees the removal: for every ending event (even when `onEndSessions` throws), and for CAEP `credential-change` and `token-claims-change`, which do not end the application's session but leave it with no tokens until the person signs in again. `removeTokensOn` (default `DEFAULT_TOKEN_REMOVING_EVENTS`) chooses that set.
+
+A removal that cannot be done now (a store or key error) leaves the SET unacknowledged, so it is delivered again, for `retryWindowMs` (default 15 minutes); after that it is refused and its events are retried from the receiver's bounded retry list at every poll, for the sessions created by the SET's `iat` plus `retryClockSkewMs` (default 60 s), where that `iat` is never later than the SET's first failure here. An event about several sessions removes every one it can; those are reported to `onEndSessions` at once, and a redelivery reports only the rest. The tokens and index rows are removed before `onEndSessions` runs; if it throws, that is logged and the SET acknowledged; a SET already applied is acknowledged again and not applied twice. Pass `receiver` to `complete()` to track a session before its tokens are cached. See [The token cache](../../../docs/token-cache.md).
+
+RISC `identifier-changed` is opt-in: the receiver does not ask for it by default. To remove a person's cached tokens when their identifier changes, request it and add it to `removeTokensOn`:
+
+```ts
+import { DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, SignalsReceiver } from 'oidc-caep-risc-nodejs';
+
+const receiver = new SignalsReceiver({
+  // ...
+  relyingParty: rp,
+  eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
+  removeTokensOn: [...DEFAULT_TOKEN_REMOVING_EVENTS, EVENT.identifierChanged],
+});
+``` See [The token cache](../../../docs/token-cache.md).
+
 ## Authentication
 
 iya-sts accepts an access token on `/ssf` when the token's scope includes `ssf.manage` and the application holds the `SSF_MANAGE` role. `ssf.manage` covers read. The token is the application's, from the client-credentials grant, not a person's access token. `rp.signalsRequest(scope)` sends every call with it: as a DPoP-bound token with a proof (`ath`, `htm`, `htu`, and a retry when the transmitter asks for a nonce) when DPoP is in use, as a Bearer token otherwise:

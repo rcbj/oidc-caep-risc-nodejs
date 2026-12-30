@@ -14,11 +14,25 @@ import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { fetchJwks, idTokenAlgorithms, validateIdToken } from './id-token.ts';
 import { codeChallengeS256, randomToken } from './pkce.ts';
 import type { AccessRequest, Decision, EmbeddedPep } from './pep.ts';
-import { MemoryTokenStore, type CachedSession, type TokenStore } from './token-store.ts';
+import { MemoryTokenStore, memoryStoreKeyProvider, type CachedSession, type StoredSession, type TokenStore } from './token-store.ts';
+import { redactSecrets, redactTokens, type CacheKeyProvider } from './cache-crypto.ts';
+import { SessionCache, type SessionRead } from './session-cache.ts';
 import type { Jwk } from './ssf/jws.ts';
+import { trackedFromLogin, type TrackedSession } from './ssf/session-index.ts';
 
 /** An access token is renewed when it has this little time left. */
 const RENEW_BEFORE_MS = 30_000;
+
+/**
+ * A refresh refused with invalid_grant reads the store at once and, finding no rotated entry, once
+ * more after this long, for another process's write-back still on its way. As the sibling libraries.
+ */
+const REFRESH_RACE_SETTLE_MS = 250;
+
+/** The default idle timeout of a cached session: 24 hours. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 24 * 60 * 60_000;
+/** The default absolute lifetime of a cached session: 30 days. */
+export const DEFAULT_ABSOLUTE_LIFETIME_MS = 30 * 24 * 60 * 60_000;
 
 const FRONT_CHANNEL_TOKENS = ['access_token', 'id_token', 'refresh_token', 'token_type'];
 
@@ -77,12 +91,46 @@ export interface CompleteOptions {
    * omitted, one is made and returned as {@link OidcLogin.session}.
    */
   session?: string;
+  /**
+   * The Shared Signals receiver that follows this application's sessions. When given, the session is
+   * tracked BEFORE its tokens are cached, and a track() that fails fails the sign-in with nothing
+   * cached, so there is never a cached session a revocation cannot find.
+   */
+  receiver?: {
+    /** Answers true when this call added the session (as {@link SignalsReceiver.track} does). */
+    track(session: TrackedSession): unknown;
+    untrack?(localId: string, options?: { removeTokens?: boolean }): unknown;
+  };
+  /** When the application's session ends anyway, for the receiver's index. */
+  sessionExpiresAt?: Date;
 }
 
 /** Options that are objects rather than configuration. */
 export interface RelyingPartyOptions {
-  /** Where sign-in tokens are cached. Default: this process's memory. */
-  tokenStore?: TokenStore;
+  /** Where sign-in tokens are cached. Default: this process's memory ({@link MemoryTokenStore}). */
+  tokenStore?: TokenStore | TokenStore<StoredSession>;
+  /**
+   * The keys that encrypt every cache entry and key the slot HMAC. Default: for the library's own
+   * {@link MemoryTokenStore} (the default store, or one passed in), the store's own random key (a
+   * {@link RandomCacheKeyProvider} made with the store, shared by every relying party over it); for any other store, none — its entries are written as before, in
+   * plain JSON, and one warning names this option. Give a shared or persistent store a
+   * {@link StaticCacheKeyProvider}, or a provider over a KMS, so that every process reads the others'.
+   */
+  cacheKeyProvider?: CacheKeyProvider;
+  /** Milliseconds a cached session may go unused before it is no session. Default 24 hours; 0 turns it off. */
+  idleTimeout?: number;
+  /** Milliseconds after the sign-in a cached session lasts, however often it is refreshed. Default 30 days; 0 turns it off. */
+  absoluteLifetime?: number;
+  /** Bound into every encrypted entry. Default `oidc-caep-risc-nodejs/<client_id>`. Processes sharing a store use the same one. */
+  cacheNamespace?: string;
+  /** Where the relying party warns. Default console. */
+  log?: Pick<Console, 'warn'>;
+}
+
+function lifetime(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new OidcError('config', `${name} must be a number of milliseconds, 0 or more`);
+  return value;
 }
 
 /** An access token and how to present it: `Bearer`, or `DPoP` with a proof. */
@@ -155,7 +203,7 @@ export class RelyingParty {
   /** This client's private encryption keys, for JWE ID Tokens and UserInfo. */
   readonly #encryptionKeys: EncJwk[];
   readonly #pep: EmbeddedPep | null;
-  readonly #store: TokenStore;
+  readonly #cache: SessionCache;
   /**
    * The refresh in flight for each session, so concurrent callers share one. removeSession() marks
    * it cancelled, and a cancelled refresh never writes its tokens back.
@@ -173,14 +221,22 @@ export class RelyingParty {
   readonly #clientCredentialsFetch = new Map<string, Promise<ClientCredentials>>();
 
   private constructor(config: ResolvedConfig, metadata: ProviderMetadata, key: SigningKey | undefined,
-    dpop: DpopSigner | undefined, pep: EmbeddedPep | null, store: TokenStore) {
-    this.config = config;
+    dpop: DpopSigner | undefined, pep: EmbeddedPep | null, cache: SessionCache) {
+    // A copy, so the redacting toJSON/inspect go on this relying party's configuration and never on
+    // an object the application passed in.
+    this.config = redactSecrets({ ...config }, 'ResolvedConfig');
     this.metadata = metadata;
     this.#key = key;
     this.#dpop = dpop;
     this.#encryptionKeys = config.encryptionKeys ?? [];
     this.#pep = pep;
-    this.#store = store;
+    this.#cache = cache;
+    const shown = `RelyingParty { issuer: ${JSON.stringify(metadata.issuer)}, clientId: ${JSON.stringify(config.clientId)} }`;
+    Object.defineProperties(this, {
+      toString: { value: () => shown, enumerable: false },
+      toJSON: { value: () => ({ issuer: metadata.issuer, clientId: config.clientId }), enumerable: false },
+      [Symbol.for('nodejs.util.inspect.custom')]: { value: () => shown, enumerable: false },
+    });
     this.#algorithms = idTokenAlgorithms(metadata.id_token_signing_alg_values_supported, config.idTokenSignedResponseAlg, config.idTokenSigningAlgs);
   }
 
@@ -261,7 +317,7 @@ export class RelyingParty {
     }
     // pep.ts, and through it iya-pep, load only when a pep section is present.
     const pep = config.pep != null ? await (await import('./pep.ts')).buildEmbeddedPep(config, metadata, dpop) : null;
-    return new RelyingParty(config, metadata, key, dpop, pep, options.tokenStore ?? new MemoryTokenStore());
+    return new RelyingParty(config, metadata, key, dpop, pep, sessionCacheFor(config, options));
   }
 
   /** The embedded PEP, or null when the configuration has no pep section. */
@@ -424,24 +480,40 @@ export class RelyingParty {
     }
     const login = loginFrom(tokens, claims);
     const session = options.session ?? randomToken();
-    await this.#store.set(session, cachedFrom(login));
-    return { ...login, session };
+    const added = options.receiver ? await options.receiver.track(trackedFromLogin(session, login, options.sessionExpiresAt)) : false;
+    try {
+      await this.#cache.write(session, cachedFrom(login));
+    } catch (err) {
+      // Forget the session only if this call added it: one the receiver followed already (a sign-in
+      // under the application's existing id) stays followed. Its tokens were never written.
+      if (added === true) {
+        try {
+          await options.receiver?.untrack?.(session, { removeTokens: false });
+        } catch {
+          // The write's failure is the one to report; the row left behind names no cached tokens.
+        }
+      }
+      throw err;
+    }
+    return redactTokens({ ...login, session }, 'OidcLogin');
   }
 
   /**
    * A valid access token for a session {@link RelyingParty.complete} cached: the cached one while it
    * has more than 30 seconds left, otherwise one from the refresh token (with a DPoP proof when DPoP
-   * is in use), which replaces the cached tokens. A session that is not cached, or whose refresh
-   * fails, is refused; a failed refresh also removes the session.
+   * is in use), which replaces the cached tokens. A session that is not cached, has outlived its idle
+   * timeout or absolute lifetime, or whose refresh fails, is refused; a failed refresh also removes
+   * the session, unless another process rotated its tokens meanwhile, in which case those are used.
    */
   async accessToken(session: string): Promise<AccessToken> {
-    const cached = await this.#store.get(session);
-    if (!cached) throw new OidcError('validation', 'there are no tokens for this session; sign in again');
-    if (cached.expiresAt === undefined || cached.expiresAt - Date.now() > RENEW_BEFORE_MS) return accessTokenOf(cached);
+    const read = await this.#cache.read(session);
+    if (!read) throw new OidcError('validation', 'there are no tokens for this session; sign in again');
+    if (!expiring(read.tokens)) return accessTokenOf(read.tokens);
+    // One refresh per session at a time in this process: concurrent callers wait for its result.
     const running = this.#renewing.get(session);
     if (running) return running.promise;
     const flight = { cancelled: false } as { promise: Promise<AccessToken>; cancelled: boolean };
-    flight.promise = this.#renew(session, cached, flight).finally(() => {
+    flight.promise = this.#renew(session, read, flight).finally(() => {
       if (this.#renewing.get(session) === flight) this.#renewing.delete(session);
     });
     this.#renewing.set(session, flight);
@@ -450,11 +522,46 @@ export class RelyingParty {
 
   /** The tokens cached for a session, or `undefined`. They are this process's; never put them in a page. */
   async sessionTokens(session: string): Promise<OidcLogin | undefined> {
-    const cached = await this.#store.get(session);
-    return cached ? { ...loginOf(cached), session } : undefined;
+    const read = await this.#cache.read(session);
+    return read ? redactTokens({ ...loginOf(read.tokens), session }, 'OidcLogin') : undefined;
   }
 
-  /** Forgets a session's tokens: at sign-out, or when a CAEP event ends the session. */
+  /**
+   * Caches tokens under a session, as {@link RelyingParty.complete} does: for tokens this application
+   * obtained another way, or moved from another store. The idle timeout and absolute lifetime start now.
+   */
+  async storeSession(session: string, tokens: CachedSession): Promise<void> {
+    if (!session) throw new OidcError('config', 'storeSession needs a session id');
+    await this.#cache.write(session, { ...tokens });
+  }
+
+  /**
+   * Forgets a session's tokens only if they are `subject`'s: what the Shared Signals receiver calls,
+   * so a stale index row cannot remove the tokens of whoever signed in under a reused session id
+   * since. Answers true when the session is gone (or was never there), false when it belongs to
+   * someone else and was kept. Deleted by compare-and-set against the entry read. Throws, keeping the
+   * entry, when the entry is under a key this process does not have or the key provider fails: the
+   * caller must try again later (the receiver leaves the event unacknowledged, so it comes back).
+   */
+  async removeSessionOf(session: string, subject: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const found = await this.#cache.peek(session);
+      if (found.kind === 'absent') return true;
+      if (found.kind === 'unknown-key') {
+        throw new OidcError('cache_key_unavailable', 'the cached session is under a cache key this process does not have; try again later');
+      }
+      if (found.read.tokens.subject !== subject) return false;
+      const flight = this.#renewing.get(session);
+      if (flight) {
+        flight.cancelled = true;
+        this.#renewing.delete(session);
+      }
+      if (await this.#cache.replace(session, found.read, null)) return true;
+    }
+    throw new OidcError('config', 'the cached session kept changing while it was being removed; try again later');
+  }
+
+  /** Forgets a session's tokens: at sign-out, or when a CAEP or RISC event ends the session. */
   async removeSession(session: string): Promise<void> {
     // A refresh in flight for this session must not write its tokens back when it lands.
     const flight = this.#renewing.get(session);
@@ -462,38 +569,56 @@ export class RelyingParty {
       flight.cancelled = true;
       this.#renewing.delete(session);
     }
-    await this.#store.delete(session);
+    await this.#cache.remove(session);
   }
 
-  async #renew(session: string, cached: CachedSession, flight: { cancelled: boolean }): Promise<AccessToken> {
+  async #renew(session: string, read: SessionRead, flight: { cancelled: boolean }): Promise<AccessToken> {
+    const cached = read.tokens;
+    const removed = () => new OidcError('validation', 'the session was removed while its tokens were being refreshed; sign in again');
     if (!cached.refreshToken) {
-      await this.#deleteIfUnchanged(session, cached);
+      await this.#cache.replace(session, read, null);
       throw new OidcError('protocol', 'the access token has expired and there is no refresh token; sign in again');
     }
     let login: OidcLogin;
     try {
       login = await this.refresh(cached.refreshToken, { previous: loginOf(cached) });
     } catch (err) {
-      if (!flight.cancelled) await this.#deleteIfUnchanged(session, cached);
+      if (!flight.cancelled) {
+        // The provider refused the refresh token this process sent (invalid_grant, say). If another
+        // process rotated it meanwhile, the store holds the new tokens: use them. Otherwise the
+        // session is over, and its entry goes — but only the entry this refresh started from.
+        // A refused refresh token (invalid_grant) is what the loser of a race with another process
+        // sees when the provider rotates them; the winner's write-back may still be on its way, so
+        // that one case reads at once and, finding nothing newer, once more after a moment.
+        const rotated = (now: SessionRead | undefined) =>
+          !!now && now.tokens.refreshToken !== cached.refreshToken && now.tokens.subject === cached.subject && !flight.cancelled;
+        let now = await this.#cache.read(session, { touch: false });
+        if (rotated(now)) return accessTokenOf(now!.tokens);
+        if (err instanceof OidcError && err.oauthError === 'invalid_grant' && now && !flight.cancelled) {
+          await new Promise((resolve) => setTimeout(resolve, REFRESH_RACE_SETTLE_MS));
+          now = await this.#cache.read(session, { touch: false });
+          if (rotated(now)) return accessTokenOf(now!.tokens);
+        }
+        if (now && !flight.cancelled && sameEntry(now.tokens, cached)) await this.#cache.replace(session, now, null);
+      }
       if (err instanceof OidcError) throw err;
       throw new OidcError('protocol', `the refresh failed: ${(err as Error).message}`, { cause: err });
     }
     // The renewed tokens replace the entry only if it is still the one this refresh started from:
-    // a sign-out (removeSession) or a newer sign-in under the same id while the request was out wins.
-    const removed = () => new OidcError('validation', 'the session was removed while its tokens were being refreshed; sign in again');
-    if (flight.cancelled) throw removed();
-    const current = await this.#store.get(session);
-    if (flight.cancelled || !current) throw removed();
-    if (!sameEntry(current, cached)) return accessTokenOf(current);
+    // a sign-out (removeSession), a revocation, or a newer sign-in under the same id while the
+    // request was out wins. Written by compare-and-set on the version, so a deleted entry is never
+    // brought back; a write that lost only to a lastUsedAt touch (the same tokens) is tried again.
     const renewed = cachedFrom(login);
-    await this.#store.set(session, renewed);
-    return accessTokenOf(renewed);
-  }
-
-  /** Deletes a session's entry unless a newer sign-in has replaced it meanwhile. */
-  async #deleteIfUnchanged(session: string, cached: CachedSession): Promise<void> {
-    const current = await this.#store.get(session);
-    if (current && sameEntry(current, cached)) await this.#store.delete(session);
+    let expected: SessionRead | undefined = read;
+    for (let attempt = 0; attempt < 5 && expected; attempt++) {
+      if (flight.cancelled) throw removed();
+      if (await this.#cache.replace(session, expected, renewed)) return accessTokenOf(renewed);
+      const now: SessionRead | undefined = await this.#cache.read(session, { touch: false });
+      if (flight.cancelled || !now) throw removed();
+      if (!sameEntry(now.tokens, cached)) return accessTokenOf(now.tokens);
+      expected = now;
+    }
+    throw removed();
   }
 
   /**
@@ -516,7 +641,7 @@ export class RelyingParty {
     if (!claims || !idToken || !previous && !tokens.id_token) {
       throw new OidcError('protocol', 'the refresh returned no ID token and no previous sign-in was given');
     }
-    return loginFrom({ ...tokens, refresh_token: tokens.refresh_token ?? refreshToken, id_token: idToken }, claims);
+    return redactTokens(loginFrom({ ...tokens, refresh_token: tokens.refresh_token ?? refreshToken, id_token: idToken }, claims), 'OidcLogin');
   }
 
   /**
@@ -533,7 +658,7 @@ export class RelyingParty {
     const fetching = (async () => {
       const body = new URLSearchParams({ grant_type: 'client_credentials', scope });
       const tokens = await this.#token(body);
-      const token = credentialsFrom(tokens);
+      const token = redactTokens(credentialsFrom(tokens), 'AccessToken');
       const until = token.expiresAt ? token.expiresAt.getTime() - 30_000 : Date.now() + 60_000;
       this.#clientCredentials = { scope, token, until };
       return token;
@@ -802,13 +927,38 @@ function loginOf(cached: CachedSession): OidcLogin {
   };
 }
 
+function expiring(cached: CachedSession): boolean {
+  return cached.expiresAt !== undefined && cached.expiresAt - Date.now() <= RENEW_BEFORE_MS;
+}
+
+/** The session cache a relying party is built with: the store, its keys, its lifetimes. */
+function sessionCacheFor(config: ResolvedConfig, options: RelyingPartyOptions): SessionCache {
+  // Every store is a JSON key-value store to the cache; the type parameter only documents what it holds.
+  const store = (options.tokenStore ?? new MemoryTokenStore<StoredSession>()) as TokenStore<StoredSession>;
+  let keyProvider = options.cacheKeyProvider;
+  // The memory store's random key is the store's: every relying party over one store shares it.
+  if (!keyProvider && store instanceof MemoryTokenStore) keyProvider = memoryStoreKeyProvider(store);
+  if (!keyProvider) {
+    // One warning when the relying party is built, never per sign-in.
+    (options.log ?? console).warn('oidc-caep-risc-nodejs: the tokenStore given is not a MemoryTokenStore and no cacheKeyProvider is set, '
+      + 'so its entries are written unencrypted; set cacheKeyProvider to encrypt them');
+  }
+  return new SessionCache({
+    store,
+    keyProvider,
+    namespace: options.cacheNamespace ?? `oidc-caep-risc-nodejs/${config.clientId}`,
+    idleTimeout: lifetime(options.idleTimeout, DEFAULT_IDLE_TIMEOUT_MS, 'idleTimeout'),
+    absoluteLifetime: lifetime(options.absoluteLifetime, DEFAULT_ABSOLUTE_LIFETIME_MS, 'absoluteLifetime'),
+  });
+}
+
 function accessTokenOf(cached: CachedSession): AccessToken {
-  return {
+  return redactTokens({
     accessToken: cached.accessToken,
     tokenType: cached.tokenType,
     ...(cached.expiresAt !== undefined ? { expiresAt: new Date(cached.expiresAt) } : {}),
     ...(cached.scope ? { scope: cached.scope } : {}),
-  };
+  }, 'AccessToken');
 }
 
 function loginFrom(tokens: TokenResponse, claims: Record<string, unknown>): OidcLogin {
