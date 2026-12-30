@@ -561,6 +561,29 @@ export class RelyingParty {
     throw new OidcError('config', 'the cached session kept changing while it was being removed; try again later');
   }
 
+  /**
+   * The sign-in marker of a session's cached entry, read without decrypting (see
+   * {@link removeUnreadableSession}); undefined when nothing is cached. For the Shared Signals receiver.
+   */
+  async sessionSignInMarker(session: string): Promise<string | undefined> {
+    return this.#cache.markerOf(session);
+  }
+
+  /**
+   * Removes a session's cached entry that this process cannot read, only while it carries the
+   * sign-in marker read earlier, by compare-and-set; a newer sign-in under the same id is kept.
+   * Answers true when it is gone. For the Shared Signals receiver's retries past its window.
+   */
+  async removeUnreadableSession(session: string, marker: string): Promise<boolean> {
+    const flight = this.#renewing.get(session);
+    const removed = await this.#cache.removeIfMarker(session, marker);
+    if (removed && flight) {
+      flight.cancelled = true;
+      this.#renewing.delete(session);
+    }
+    return removed;
+  }
+
   /** Forgets a session's tokens: at sign-out, or when a CAEP or RISC event ends the session. */
   async removeSession(session: string): Promise<void> {
     // A refresh in flight for this session must not write its tokens back when it lands.

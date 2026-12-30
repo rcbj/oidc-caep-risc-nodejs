@@ -50,6 +50,16 @@ function newVersion(): string {
   return `${randomBytes(12).toString('base64url')}.1`;
 }
 
+/**
+ * An entry's sign-in marker: the generation of its version, set when a sign-in writes the entry and
+ * kept by every touch, refresh and re-encryption after it, and readable without decrypting. An entry
+ * with no generation (an older release's) is marked by its whole version.
+ */
+export function signInMarker(version: string): string {
+  const dot = version.lastIndexOf('.');
+  return dot > 0 ? version.slice(0, dot) : `version:${version}`;
+}
+
 /** The next version within the entry's generation; an entry with none (an older release's) starts one. */
 function nextVersion(previous: string): string {
   const dot = previous.lastIndexOf('.');
@@ -154,6 +164,29 @@ export class SessionCache {
     if (decoded === 'unknown-key') return { kind: 'unknown-key' };
     const read = await this.read(session, { touch: false });
     return read ? { kind: 'session', read } : { kind: 'absent' };
+  }
+
+  /** The sign-in marker of the slot's entry, read without decrypting; undefined when there is none. */
+  async markerOf(session: string): Promise<string | undefined> {
+    const raw = await this.#store.get(await this.slot(session));
+    return raw ? signInMarker(versionOf(raw)) : undefined;
+  }
+
+  /**
+   * Deletes the slot's entry, without decrypting it, only while it carries `marker`, by
+   * compare-and-set against the version read. Answers true when it is gone (or was never there),
+   * false when a newer sign-in holds the slot (kept).
+   */
+  async removeIfMarker(session: string, marker: string): Promise<boolean> {
+    const slot = await this.slot(session);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const raw = await this.#store.get(slot);
+      if (!raw) return true;
+      const version = versionOf(raw);
+      if (signInMarker(version) !== marker) return false;
+      if (await this.#cas(slot, version, null)) return true;
+    }
+    throw new OidcError('cache_key_unavailable', 'the cached session kept changing while it was being removed; try again later');
   }
 
   /** Writes a new sign-in over whatever the slot held. Returns the version written. */

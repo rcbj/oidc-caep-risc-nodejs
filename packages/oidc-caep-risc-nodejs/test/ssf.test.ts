@@ -1242,6 +1242,142 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     assert.deepEqual(ended, [['L-x1']]);
   });
 
+  describe('an entry this process cannot read, under a person an event names', () => {
+    /** Two processes over one store: A holds k1 and k2 (writes under k2), B only k1. B receives. */
+    const twoProcesses = async (options: { onGet?: (slot: string, rows: Map<string, string>) => void } = {}) => {
+      const rows = new Map<string, string>();
+      const k1 = randomBytes(32);
+      const k2 = randomBytes(32);
+      const indexKey = randomBytes(32);
+      class Watched extends SharedMapStore {
+        override async get(slot: string): Promise<StoredSession | undefined> {
+          const got = await super.get(slot);
+          options.onGet?.(slot, this.rows);
+          return got;
+        }
+      }
+      const a = await RelyingParty.create(providerConfig(provider), { tokenStore: new SharedMapStore(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
+      const b = await RelyingParty.create(providerConfig(provider), { tokenStore: new Watched(rows), cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+      const clock = { now: Date.now() };
+      const ended: string[][] = [];
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url,
+        headers: () => ({ authorization: 'Bearer app-token' }),
+        relyingParty: b,
+        addSubjects: false,
+        onEndSessions: (ids) => { ended.push([...ids].sort()); },
+        pollIntervalMs: 60_000,
+        now: () => clock.now,
+        log: { info() {}, warn() {}, error() {} },
+      });
+      await receiver.start();
+      receiver.stop();
+      await receiver.pollOnce(); // the poll start() began
+      const slotOf = (id: string) => hashedSlot(id, indexKey);
+      return { rows, a, b, clock, ended, receiver, slotOf };
+    };
+    const old = (s: ReturnType<typeof session>) => ({ ...s, createdAt: new Date(Date.now() - 60_000) });
+    /** What another process's touch (a later count) and re-seal (another key) do to a row, seen from here. */
+    const touchAndReseal = (rows: Map<string, string>, slot: string) => {
+      const row = JSON.parse(rows.get(slot)!) as { version: string; kid: string; nonce: string; ct: string };
+      const dot = row.version.lastIndexOf('.');
+      row.version = `${row.version.slice(0, dot)}.${Number(row.version.slice(dot + 1)) + 1}`;
+      row.kid = 'k3';
+      row.nonce = randomBytes(12).toString('base64url');
+      row.ct = randomBytes(48).toString('base64url');
+      rows.set(slot, JSON.stringify(row));
+    };
+
+    it('inside the window it is kept, the readable one goes and is reported, and the SET is left for redelivery', async () => {
+      const { rows, a, b, ended, receiver, slotOf } = await twoProcesses();
+      const unreadable = old(session('L-c1', 'cal', 'IDP-C1'));
+      const readable = old(session('L-c2', 'cal', 'IDP-C2'));
+      await a.storeSession(unreadable.localId, cachedFor(unreadable, 'c1'));
+      await b.storeSession(readable.localId, cachedFor(readable, 'c2'));
+      for (const one of [unreadable, readable]) await receiver.track(one);
+      const jti = deliver(stub, EVENT.accountDisabled, userOf('cal'));
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      assert.ok(rows.has(slotOf(unreadable.localId)), 'the unreadable entry remains');
+      assert.equal(await a.sessionTokens(readable.localId), undefined);
+      assert.deepEqual(ended, [['L-c2']]);
+      assert.ok(stub.queue.has(jti) && !stub.acked.includes(jti) && !(jti in stub.errs), 'redelivered');
+    });
+
+    it('past the window the retry deletes the entry recorded at the first failure, after a touch and a re-seal', async () => {
+      const { rows, a, clock, ended, receiver, slotOf } = await twoProcesses();
+      const unreadable = old(session('L-d5', 'dot', 'IDP-D5'));
+      await a.storeSession(unreadable.localId, cachedFor(unreadable, 'd5'));
+      await receiver.track(unreadable);
+      const jti = deliver(stub, EVENT.accountDisabled, userOf('dot'));
+      await receiver.pollOnce(); // the first failure records it
+      touchAndReseal(rows, slotOf(unreadable.localId));
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      await receiver.pollOnce(); // the retry
+      assert.ok(jti in stub.errs);
+      assert.ok(!rows.has(slotOf(unreadable.localId)), 'deleted: the same sign-in');
+      assert.deepEqual(ended, [['L-d5']]);
+    });
+
+    it('past the window a newer sign-in in the recorded slot, and an entry not recorded, are kept', async () => {
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses();
+      const recorded = old(session('L-e5', 'eve', 'IDP-E5'));
+      await a.storeSession(recorded.localId, cachedFor(recorded, 'e5'));
+      await receiver.track(recorded);
+      deliver(stub, EVENT.accountDisabled, userOf('eve'));
+      await receiver.pollOnce(); // the first failure records L-e5
+      await a.storeSession(recorded.localId, cachedFor(recorded, 'e5-again')); // a new sign-in, same slot
+      const later = old(session('L-e6', 'eve', 'IDP-E6')); // under the person, but not recorded
+      await a.storeSession(later.localId, cachedFor(later, 'e6'));
+      await receiver.track(later);
+      const newer = rows.get(slotOf(recorded.localId));
+      clock.now += 900_000;
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      assert.equal(rows.get(slotOf(recorded.localId)), newer, 'the newer sign-in is kept');
+      assert.ok(rows.has(slotOf(later.localId)), 'the entry not recorded is kept');
+    });
+
+    it('past the window a row that changes between the read and the delete is not deleted blindly', async () => {
+      let race: ((slot: string, rows: Map<string, string>) => void) | undefined;
+      const { rows, a, clock, receiver, slotOf } = await twoProcesses({ onGet: (slot, map) => race?.(slot, map) });
+      const touched = old(session('L-f5', 'fay', 'IDP-F5'));
+      const resigned = old(session('L-f6', 'fay', 'IDP-F6'));
+      for (const one of [touched, resigned]) {
+        await a.storeSession(one.localId, cachedFor(one, one.localId));
+        await receiver.track(one);
+      }
+      deliver(stub, EVENT.accountDisabled, userOf('fay'));
+      await receiver.pollOnce(); // the first failure records both
+      clock.now += 900_000;
+      await receiver.pollOnce(); // refused and retry-listed
+      // During the retry, right after its read: another process touches L-f5 (same sign-in) and
+      // signs in afresh under L-f6 (a new sign-in).
+      // The retry reads each slot twice: once trying to open it, once (by marker) before its
+      // compare-and-set. The change lands right after that second read.
+      const fired = new Set<string>();
+      const reads = new Map<string, number>();
+      race = (slot, map) => {
+        reads.set(slot, (reads.get(slot) ?? 0) + 1);
+        if (reads.get(slot) !== 2 || fired.has(slot) || !map.has(slot)) return;
+        const row = JSON.parse(map.get(slot)!) as { version: string };
+        if (slot === slotOf(touched.localId)) {
+          fired.add(slot);
+          touchAndReseal(map, slot);
+        } else if (slot === slotOf(resigned.localId)) {
+          fired.add(slot);
+          map.set(slot, JSON.stringify({ ...row, version: `${randomBytes(12).toString('base64url')}.1` }));
+        }
+      };
+      const resignedNow = () => rows.get(slotOf(resigned.localId));
+      await receiver.pollOnce();
+      assert.equal(fired.size, 2, 'both rows changed under the retry');
+      assert.ok(!rows.has(slotOf(touched.localId)), 'a touch keeps the sign-in: deleted after reading again');
+      assert.ok(resignedNow(), 'a new sign-in: kept');
+    });
+  });
+
   it('the default memory index keeps nothing in the clear', () => {
     const index = new MemorySessionIndex();
     index.add({ localId: 'L-secret', person: 'urn:uuid:secret-person', email: 'Secret@Example.com', idpSession: 'IDP-SECRET' });

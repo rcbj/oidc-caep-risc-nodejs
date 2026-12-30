@@ -70,6 +70,10 @@ export interface SignalsReceiverOptions {
      * {@link removeSession}.
      */
     removeSessionOf?(session: string, subject: string): Promise<boolean>;
+    /** See {@link RelyingParty.sessionSignInMarker}. */
+    sessionSignInMarker?(session: string): Promise<string | undefined>;
+    /** See {@link RelyingParty.removeUnreadableSession}. */
+    removeUnreadableSession?(session: string, marker: string): Promise<boolean>;
     pep?: {
       config(): { mode?: string; permitCacheMs?: number; application?: string };
       onPolicyEvent(payload: unknown): unknown;
@@ -160,6 +164,11 @@ interface StreamConfig {
   events_requested?: string[];
 }
 
+/** Whether a removal failed because the entry cannot be read here (a key this process lacks, a provider failure). */
+function unreadable(err: unknown): boolean {
+  return err instanceof OidcError && err.code === 'cache_key_unavailable';
+}
+
 /** How many applied SETs are remembered, to recognise a redelivery. */
 const APPLIED_JTIS = 10_000;
 
@@ -170,12 +179,19 @@ const RETRY_BUDGET_MS = 2_000;
 /** A SET that could not be applied now (a store or key error) and must come back: no ack, no setErrs. */
 class RetryLater extends Error {}
 
+/**
+ * Sessions whose cached entries this process could not read when a SET first failed, each with the
+ * entry's sign-in marker then. Past the window, the retry deletes those (and only while their marker
+ * is the same); a newer sign-in, or an entry not captured, is kept.
+ */
+type Captured = Map<string, string>;
+
 /** A verified SET's claims: what applying it needs. */
 type SetPayload = Record<string, unknown>;
 
 /** Work the receiver applies again at the start of every poll until it succeeds. */
 type RetryItem =
-  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined }
+  | { kind: 'event'; jti: string; payload: SetPayload; done: Set<string>; iat: number | undefined; captured: Captured }
   | { kind: 'evicted'; localId: string };
 
 export class SignalsReceiver {
@@ -209,12 +225,12 @@ export class SignalsReceiver {
   /** The jti of every SET applied lately (bounded, oldest first), so a redelivery is not applied twice. */
   readonly #applied = new Map<string, true>();
   /** SETs left unacknowledged: when each first failed, and which of its events were applied. Bounded. */
-  readonly #failing = new Map<string, { at: number; done: Set<string> }>();
+  readonly #failing = new Map<string, { at: number; done: Set<string>; captured: Captured }>();
   /**
    * SETs pushed out of #failing by newer failures, with when they first failed: past the window
    * already, whatever their next failure says. Bounded like #failing.
    */
-  readonly #pastWindow = new Map<string, number>();
+  readonly #pastWindow = new Map<string, { at: number; captured: Captured }>();
   /** Events and evicted sessions still to apply, oldest first. Bounded by retryListSize. */
   #retry: RetryItem[] = [];
   /** Whether the retry budget's running out has been logged since the list last drained within it. */
@@ -561,15 +577,17 @@ export class SignalsReceiver {
       let payload: SetPayload | undefined;
       const failing = this.#failing.get(jti);
       const done = failing?.done ?? new Set<string>();
+      // Filled by this attempt; kept only when this is the SET's first failure.
+      const capturing: Captured = new Map();
       try {
         payload = await this.#verify(jti, token);
-        await this.#apply(jti, payload, done);
+        await this.#apply(jti, payload, done, undefined, capturing);
         this.#failing.delete(jti);
         this.#remember(jti);
         this.#ack.push(jti);
       } catch (err) {
         if (err instanceof RetryLater && payload) {
-          this.#failed(jti, payload, done, failing);
+          this.#failed(jti, payload, done, failing, capturing);
           continue;
         }
         const description = (err as Error).message;
@@ -586,22 +604,26 @@ export class SignalsReceiver {
    * After that it is refused, and its events go on the retry list, applied again at every poll.
    * Logged once, when it is refused, with a fixed text.
    */
-  #failed(jti: string, payload: SetPayload, done: Set<string>, failing: { at: number; done: Set<string> } | undefined): void {
+  #failed(jti: string, payload: SetPayload, done: Set<string>,
+    failing: { at: number; done: Set<string>; captured: Captured } | undefined, capturing: Captured): void {
     const now = this.#options.now();
-    const evictedAt = failing ? undefined : this.#pastWindow.get(jti);
-    if (evictedAt !== undefined) this.#pastWindow.delete(jti);
+    const evicted = failing ? undefined : this.#pastWindow.get(jti);
+    if (evicted !== undefined) this.#pastWindow.delete(jti);
+    const evictedAt = evicted?.at;
     const first = failing?.at ?? evictedAt ?? now;
+    // What could not be read is recorded at the first failure, and kept from then on.
+    const captured = failing?.captured ?? evicted?.captured ?? capturing;
     // A SET forgotten from #failing is past the window: it does not get a new one. Nor does a SET
     // issued longer ago than the window, whether or not this receiver saw it fail before.
     const issuedLongAgo = typeof payload.iat === 'number' && now - payload.iat * 1000 > this.#options.retryWindowMs;
     if (evictedAt === undefined && !issuedLongAgo && now - first < this.#options.retryWindowMs) {
       if (!failing) {
-        this.#failing.set(jti, { at: first, done });
+        this.#failing.set(jti, { at: first, done, captured });
         while (this.#failing.size > this.#options.failureTrackSize) {
           const [oldest, entry] = this.#failing.entries().next().value ?? [];
           if (oldest === undefined || !entry) break;
           this.#failing.delete(oldest);
-          this.#pastWindow.set(oldest, entry.at);
+          this.#pastWindow.set(oldest, { at: entry.at, captured: entry.captured });
           while (this.#pastWindow.size > this.#options.failureTrackSize) {
             const gone = this.#pastWindow.keys().next().value;
             if (gone === undefined) break;
@@ -618,7 +640,7 @@ export class SignalsReceiver {
     // what a late re-application ends.
     const failedAt = Math.floor(first / 1000);
     const iat = typeof payload.iat === 'number' ? Math.min(payload.iat, failedAt) : failedAt;
-    this.#enqueue({ kind: 'event', jti, payload, done, iat });
+    this.#enqueue({ kind: 'event', jti, payload, done, iat, captured });
   }
 
   #enqueue(item: RetryItem): void {
@@ -648,7 +670,7 @@ export class SignalsReceiver {
         if (item.kind === 'evicted') await this.#options.relyingParty?.removeSession(item.localId);
         else {
           // Re-applied later: only sessions that existed when the event was issued are its sessions.
-          await this.#apply(item.jti, item.payload, item.done, item.iat);
+          await this.#apply(item.jti, item.payload, item.done, item.iat, item.captured, true);
           this.#remember(item.jti);
         }
       } catch {
@@ -703,7 +725,8 @@ export class SignalsReceiver {
    * they are skipped, so a retry does not run a handler twice. With `iat` (a re-application from the
    * retry list), a session created after it is not one the event is about, and is left alone.
    */
-  async #apply(jti: string, payload: SetPayload, done: Set<string>, iat?: number): Promise<void> {
+  async #apply(jti: string, payload: SetPayload, done: Set<string>, iat: number | undefined,
+    captured: Captured, pastWindow = false): Promise<void> {
     const events = payload.events as Record<string, Record<string, unknown>>;
     for (const [type, body] of Object.entries(events)) {
       if (done.has(type)) continue;
@@ -736,8 +759,36 @@ export class SignalsReceiver {
           try {
             mine = await this.#removeTokens(id, subject);
           } catch (err) {
-            failure ??= err;
-            continue;
+            if (!unreadable(err)) {
+              failure ??= err;
+              continue;
+            }
+            // An entry this process cannot read is never deleted inside the window: the SET is
+            // left for redelivery. Its sign-in marker is recorded at the first failure. Past the
+            // window, the retry deletes it only if it was recorded then and still carries that
+            // marker; a newer sign-in, or one not recorded, is kept.
+            const marker = captured.get(id);
+            if (!pastWindow) {
+              if (marker === undefined) {
+                try {
+                  const now = await this.#options.relyingParty?.sessionSignInMarker?.(id);
+                  if (now !== undefined) captured.set(id, now);
+                } catch {
+                  // Not recorded: the retry keeps this entry rather than guess.
+                }
+              }
+              failure ??= err;
+              continue;
+            }
+            const rp = this.#options.relyingParty;
+            if (marker === undefined || typeof rp?.removeUnreadableSession !== 'function') continue;
+            try {
+              mine = await rp.removeUnreadableSession(id, marker);
+            } catch (removeErr) {
+              failure ??= removeErr;
+              continue;
+            }
+            if (!mine) continue;
           }
           if (!mine || ends) {
             // A row whose local id now holds someone else's tokens is stale: forget it, leave the tokens.
