@@ -513,6 +513,62 @@ describe('Shared Signals events remove cached tokens through the store', { concu
     accessToken: `at-${tag}`, tokenType: 'Bearer', expiresAt: Date.now() + 3_600_000,
   });
 
+  const onlySession = (sid: string) => ({ format: 'complex', session: { format: 'opaque', id: sid } });
+
+  it('an account event naming only a provider session ends every session of the person who owns it', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push([...ids].sort()); });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce(); // the poll start() began
+    const s = session('L-y1', 'yara', 'IDP-Y1');
+    const t = session('L-y2', 'yara', 'IDP-Y2');
+    const other = session('L-z1', 'zane', 'IDP-Z1');
+    for (const one of [s, t, other]) {
+      await rp.storeSession(one.localId, cachedFor(one, one.localId));
+      await receiver.track(one);
+    }
+    deliver(stub, EVENT.accountDisabled, onlySession('IDP-Y1'));
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-y1', 'L-y2']], 'both of the owner\'s sessions');
+    assert.equal(await rp.sessionTokens('L-y1'), undefined);
+    assert.equal(await rp.sessionTokens('L-y2'), undefined);
+    assert.ok(await rp.sessionTokens('L-z1'), 'nobody else\'s');
+  });
+
+  it('an account event naming only a provider session with no known owner ends only that session', async () => {
+    const ended: string[][] = [];
+    const receiver = receiverFor(undefined, (ids) => { ended.push([...ids].sort()); });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce();
+    await receiver.track({ localId: 'L-a1', idpSession: 'IDP-A9' });
+    await receiver.track({ localId: 'L-a2', idpSession: 'IDP-A8' });
+    deliver(stub, EVENT.accountDisabled, onlySession('IDP-A9'));
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-a1']]);
+  });
+
+  it('session-revoked naming a provider session ends only that session', async () => {
+    const rp = await RelyingParty.create(providerConfig(provider));
+    const ended: string[][] = [];
+    const receiver = receiverFor(rp, (ids) => { ended.push([...ids].sort()); });
+    await receiver.start();
+    receiver.stop();
+    await receiver.pollOnce();
+    const s = session('L-b1', 'bea', 'IDP-B1');
+    const t = session('L-b2', 'bea', 'IDP-B2');
+    for (const one of [s, t]) {
+      await rp.storeSession(one.localId, cachedFor(one, one.localId));
+      await receiver.track(one);
+    }
+    deliver(stub, EVENT.sessionRevoked, onlySession('IDP-B1'));
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-b1']]);
+    assert.ok(await rp.sessionTokens('L-b2'), 'the other session keeps its tokens');
+  });
+
   it('an account event with a complex subject ends every session of the user, not only the named one', async () => {
     const rp = await RelyingParty.create(providerConfig(provider));
     const ended: string[][] = [];

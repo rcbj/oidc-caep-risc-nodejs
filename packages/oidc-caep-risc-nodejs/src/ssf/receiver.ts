@@ -840,7 +840,24 @@ export class SignalsReceiver {
     if (subject.idpSession && type === EVENT.sessionRevoked) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
+    // An account event that names only a provider session is about the people whose sessions came
+    // from it: every session of each of them goes. Only when no owner is known do just the sessions
+    // started from that provider session go.
+    if (subject.idpSession) return this.#ownersSessions(await this.#index.byIdpSession(subject.idpSession));
     return [];
+  }
+
+  /** Every session of the people who own `ids`; `ids` themselves when no owner is known. */
+  async #ownersSessions(ids: string[]): Promise<string[]> {
+    const owners = new Set<string>();
+    for (const id of ids) {
+      const person = (this.#followed.get(id) ?? (await this.#index.get?.(id)))?.person;
+      if (person) owners.add(person);
+    }
+    if (!owners.size) return ids;
+    const out = new Set<string>(ids);
+    for (const person of owners) for (const id of await this.#index.byPerson(person)) out.add(id);
+    return [...out];
   }
 
   #pepWantingEvents(): PepView | undefined {

@@ -71,7 +71,7 @@ The grant has to be registered on the client, next to `authorization_code` and `
 await receiver.track(trackedFromLogin(localId, login, expiresAt));
 ```
 
-That records the subject's `sub` as the person, the email, and the ID token `sid` as the provider session. `session-revoked` matches the provider session. The account events match the person, then the email. `untrack` after a local sign-out; with `relyingParty` set it also removes that session's cached tokens.
+That records the subject's `sub` as the person, the email, and the ID token `sid` as the provider session. `session-revoked` matches the provider session. The account events match the person, then the email; one that names only a provider session matches every session of the people whose sessions came from it, or just those sessions when no owner is known. `untrack` after a local sign-out; with `relyingParty` set it also removes that session's cached tokens.
 
 `track` and `untrack` may run concurrently, also for one person signing in and out in two tabs. The Add Subject and Remove Subject calls for one subject never overlap: each waits for the one before it and decides from the sessions tracked at that moment. Sessions tracked before `start()` has found the stream are added when it has. A refused Add Subject is asked again at that person's next `track`.
 
